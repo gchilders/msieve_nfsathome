@@ -12,521 +12,599 @@ benefit from your work.
 $Id$
 --------------------------------------------------------------------*/
 
-#include <sort_engine.h> /* interface to GPU sorting library */
 #include <stage1.h>
+#include <cpu_intrinsics.h>
 #include <stage1_core_gpu/stage1_core.h>
 
-/* GPU collision search; this code looks for self-collisions
-   among arithmetic progressions, by finding k1 and k2 such that
-   for two arithmetic progressions r1+k*p1^2 and r2+k*p2^2 we
-   have
-
-      r1 + k1*p1^2 = r2 + k2*p2^2
-
-   such that
-      - p1 and p2 are coprime and < 2^32
-      - the value where they coincide is of size smaller
-        than a fixed bound
-
-   This code uses a sort routine to find collisions across all the
-   p1 and p2 in the set simultaneously. We further use a 'special-q'
-   formulation where all the inputs to the sort routine are
-   constrained to fall on a third arithmetic progression r3 + k*q^2
-   for some k. We choose a given q and for each of its roots run the
-   complete sort. This is analogous to lattice sieving across the
-   interval.
-   
-   This allows us to choose q so that the sort problem is of
-   reasonable size but the collisions found are still over the
-   original, impractically large range. */
+/*#define GPU_DEBUG*/
 
 enum {
-	GPU_TRANS_PP32_R32 = 0,
-	GPU_TRANS_PP32_R64,
-	GPU_TRANS_PP64_R64,
-	GPU_FINAL_32,
-	GPU_FINAL_64,
+	GPU_BATCH_INVERT_P16_Q32 = 0,
+	GPU_BATCH_INVERT_P16_Q64,
+	GPU_BATCH_INVERT_P32_Q32,
+	GPU_BATCH_INVERT_P32_Q64,
+	GPU_TRANSFORM_P16_Q32_K32_D16,
+	GPU_TRANSFORM_P16_Q32_K64_D32,
+	GPU_TRANSFORM_P16_Q64_K32_D16,
+	GPU_TRANSFORM_P16_Q64_K64_D32,
+	GPU_TRANSFORM_P32_Q32_K64_D32,
+	GPU_TRANSFORM_P32_Q64_K64_D32,
+	GPU_BUCKET_PASS1_32,
+	GPU_BUCKET_PASS1_64,
+	GPU_BUCKET_PASS2_32,
+	GPU_BUCKET_PASS2_64,
+	GPU_TRANSPOSE_32,
+	GPU_COLLISION_UNSORT32_SMALL,
+	GPU_COLLISION_UNSORT32_LARGE,
 	NUM_GPU_FUNCTIONS /* must be last */
 };
 
 static const char * gpu_kernel_names[] = 
 {
-	"sieve_kernel_trans_pp32_r32",
-	"sieve_kernel_trans_pp32_r64",
-	"sieve_kernel_trans_pp64_r64",
-	"sieve_kernel_final_32",
-	"sieve_kernel_final_64",
-};
-
-static const gpu_arg_type_list_t gpu_kernel_args[] = 
-{
-	/* sieve_kernel_trans_pp{32|64}_r{32|64} */
-	{ 12,
-		{
-		  GPU_ARG_PTR,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_PTR,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_PTR,
-		  GPU_ARG_PTR,
-		  GPU_ARG_PTR,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_UINT32,
-		}
-	},
-	/* sieve_kernel_final_{32|64} */
-	{ 6,
-		{
-		  GPU_ARG_PTR,
-		  GPU_ARG_PTR,
-		  GPU_ARG_UINT32,
-		  GPU_ARG_PTR,
-		  GPU_ARG_PTR,
-		  GPU_ARG_UINT32,
-		}
-	},
+	"batch_invert_p16_q32",
+	"batch_invert_p16_q64",
+	"batch_invert_p32_q32",
+	"batch_invert_p32_q64",
+	"transform_p16_q32_k32_d16",
+	"transform_p16_q32_k64_d32",
+	"transform_p16_q64_k32_d16",
+	"transform_p16_q64_k64_d32",
+	"transform_p32_q32_k64_d32",
+	"transform_p32_q64_k64_d32",
+	"bucket_sort_pass1_32",
+	"bucket_sort_pass1_64",
+	"bucket_sort_pass2_32",
+	"bucket_sort_pass2_64",
+	"transpose_32",
+	"collision_search_unsorted32_small",
+	"collision_search_unsorted32_large",
 };
 
 /*------------------------------------------------------------------------*/
-
 typedef struct {
-	uint32 num_roots;
+	uint32 num_p_alloc;
+	CUdeviceptr p;
+	CUdeviceptr mont_w;
+	CUdeviceptr mont_r0;
+	CUdeviceptr mont_r1;
+	CUdeviceptr mont_r2;
+	CUdeviceptr mont_r3;
+	CUdeviceptr ss_mod_pp;
+
+	uint32 num_roots_alloc;
+	CUdeviceptr which_p;
+	CUdeviceptr roots;
+
+	uint32 num_inv_alloc;
+	CUdeviceptr q_inv;
+	CUdeviceptr scratch;
+} dev_soa_t;
+
+static void 
+dev_soa_free(dev_soa_t * soa) {
+	CUDA_TRY(cuMemFree(soa->p))
+	CUDA_TRY(cuMemFree(soa->mont_w))
+	CUDA_TRY(cuMemFree(soa->mont_r0))
+	CUDA_TRY(cuMemFree(soa->mont_r1))
+	CUDA_TRY(cuMemFree(soa->mont_r2))
+	CUDA_TRY(cuMemFree(soa->mont_r3))
+	CUDA_TRY(cuMemFree(soa->ss_mod_pp))
+	CUDA_TRY(cuMemFree(soa->which_p))
+	CUDA_TRY(cuMemFree(soa->roots))
+	CUDA_TRY(cuMemFree(soa->q_inv))
+	CUDA_TRY(cuMemFree(soa->scratch))
+}
+
+static void 
+dev_soa_realloc(dev_soa_t * soa, uint32 s0, 
+		uint32 s1, size_t sizeof_p)
+{
+	size_t sizeof_root = 2 * sizeof_p;
+	if (soa->num_p_alloc < s0) {
+		soa->num_p_alloc = s0;
+		CUDA_TRY(cuMemFree(soa->p))
+		CUDA_TRY(cuMemFree(soa->mont_w))
+		CUDA_TRY(cuMemFree(soa->mont_r0))
+		CUDA_TRY(cuMemFree(soa->mont_r1))
+		CUDA_TRY(cuMemFree(soa->mont_r2))
+		CUDA_TRY(cuMemFree(soa->mont_r3))
+		CUDA_TRY(cuMemFree(soa->ss_mod_pp))
+		CUDA_TRY(cuMemAlloc(&soa->p, s0 * sizeof_p))
+		CUDA_TRY(cuMemAlloc(&soa->mont_w, s0 * sizeof_root))
+		CUDA_TRY(cuMemAlloc(&soa->mont_r0, s0 * sizeof_root))
+		CUDA_TRY(cuMemAlloc(&soa->mont_r1, s0 * sizeof_root))
+		CUDA_TRY(cuMemAlloc(&soa->mont_r2, s0 * sizeof_root))
+		CUDA_TRY(cuMemAlloc(&soa->mont_r3, s0 * sizeof_root))
+		CUDA_TRY(cuMemAlloc(&soa->ss_mod_pp, s0 * sizeof_root))
+	}
+	if (soa->num_roots_alloc < s1) {
+		soa->num_roots_alloc = s1;
+		CUDA_TRY(cuMemFree(soa->which_p))
+		CUDA_TRY(cuMemFree(soa->roots))
+		CUDA_TRY(cuMemAlloc(&soa->which_p, s1 * sizeof(uint32)))
+		CUDA_TRY(cuMemAlloc(&soa->roots, s1 * sizeof_root))
+	}
+}
+
+/*------------------------------------------------------------------------*/
+typedef struct {
+	size_t sizeof_p;
+
 	uint32 num_p;
 	uint32 num_p_alloc;
+	void *p;
+	void *mont_w;
+	void *mont_r0;
+	void *mont_r1;
+	void *mont_r2;
+	void *mont_r3;
+	void *ss_mod_pp;
 
-	uint32 *p;
-	uint64 *start_roots;
+	uint32 num_roots;
+	uint32 num_roots_alloc;
+	uint32 *which_p;
+	void *roots;
 
-	CUdeviceptr dev_p;
-	CUdeviceptr dev_start_roots;
+	dev_soa_t dev_soa;
+} p_soa_t;
 
-	union { 
-		uint64 *roots64;
-		uint32 *roots32;
-		void *roots;
-	} r;
+static void
+p_soa_init(p_soa_t * soa, size_t sizeof_p)
+{
+	uint32 t0 = 1000;
+	uint32 t1 = 10000;
+	size_t sizeof_root = 2 * sizeof_p;
 
-} p_soa_var_t;
+	soa->sizeof_p = sizeof_p;
+	soa->num_p_alloc = t0;
+	soa->p = xmalloc(t0 * sizeof_p);
+	soa->mont_w = xmalloc(t0 * sizeof_root);
+	soa->mont_r0 = xmalloc(t0 * sizeof_root);
+	soa->mont_r1 = xmalloc(t0 * sizeof_root);
+	soa->mont_r2 = xmalloc(t0 * sizeof_root);
+	soa->mont_r3 = xmalloc(t0 * sizeof_root);
+	soa->ss_mod_pp = xmalloc(t0 * sizeof_root);
 
-#define MAX_P_SOA_ARRAYS 5
+	soa->num_roots_alloc = t1;
+	soa->which_p = (uint32 *)xmalloc(t1 * sizeof(uint32));
+	soa->roots = xmalloc(t1 * sizeof_root);
+}
 
+static void
+p_soa_free(p_soa_t * soa)
+{
+	free(soa->p);
+	free(soa->mont_w);
+	free(soa->mont_r0);
+	free(soa->mont_r1);
+	free(soa->mont_r2);
+	free(soa->mont_r3);
+	free(soa->ss_mod_pp);
+	free(soa->which_p);
+	free(soa->roots);
+	dev_soa_free(&soa->dev_soa);
+}
+
+static void
+p_soa_copy(p_soa_t * soa, CUstream stream)
+{
+	if (soa->num_p) {
+		size_t sizeof_root = 2 * soa->sizeof_p;
+		dev_soa_realloc(&soa->dev_soa, soa->num_p_alloc,
+				soa->num_roots_alloc, soa->sizeof_p);
+
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.p, soa->p,
+				soa->num_p * soa->sizeof_p, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.mont_w, soa->mont_w,
+				soa->num_p * sizeof_root, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.mont_r0, soa->mont_r0,
+				soa->num_p * sizeof_root, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.mont_r1, soa->mont_r1,
+				soa->num_p * sizeof_root, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.mont_r2, soa->mont_r2,
+				soa->num_p * sizeof_root, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.mont_r3, soa->mont_r3,
+				soa->num_p * sizeof_root, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.ss_mod_pp, soa->ss_mod_pp,
+				soa->num_p * sizeof_root, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.which_p, soa->which_p,
+				soa->num_roots * sizeof(uint32), stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.roots, soa->roots,
+				soa->num_roots * sizeof_root, stream))
+	}
+}
+
+static void
+p_soa_realloc_host(p_soa_t * soa, uint32 num_roots)
+{
+	uint32 curr_p = soa->num_p;
+	uint32 curr_roots = soa->num_roots;
+	size_t sizeof_root = 2 * soa->sizeof_p;
+
+	if (curr_p >= soa->num_p_alloc) {
+		uint32 s0 = 2 * soa->num_p_alloc;
+		soa->num_p_alloc = s0;
+		soa->p = xrealloc(soa->p, s0 * soa->sizeof_p);
+		soa->mont_w = xrealloc(soa->mont_w, s0 * sizeof_root);
+		soa->mont_r0 = xrealloc(soa->mont_r0, s0 * sizeof_root);
+		soa->mont_r1 = xrealloc(soa->mont_r1, s0 * sizeof_root);
+		soa->mont_r2 = xrealloc(soa->mont_r2, s0 * sizeof_root);
+		soa->mont_r3 = xrealloc(soa->mont_r3, s0 * sizeof_root);
+		soa->ss_mod_pp = xrealloc(soa->ss_mod_pp, s0 * sizeof_root);
+	}
+	if (curr_roots + num_roots >= soa->num_roots_alloc) {
+		uint32 s0 = 2 * (curr_roots + num_roots);
+		soa->num_roots_alloc = s0;
+		soa->which_p = (uint32 *)xrealloc(soa->which_p,
+					s0 * sizeof(uint32));
+		soa->roots = xrealloc(soa->roots, s0 * sizeof_root);
+	}
+}
+
+/*------------------------------------------------------------------------*/
 typedef struct {
-	uint32 num_arrays;
-	uint32 max_arrays;
-	uint32 max_p_roots;
-	uint32 pp_is_64;
-
-	p_soa_var_t start_soa[MAX_P_SOA_ARRAYS];
-	p_soa_var_t *soa[MAX_P_SOA_ARRAYS];
+	uint64 sieve_size;
+	p_soa_t soa16;
+	p_soa_t soa32;
 } p_soa_array_t;
 
 static p_soa_array_t *
-p_soa_array_init(uint32 degree)
+p_soa_array_init()
 {
-	uint32 i;
 	p_soa_array_t *s = (p_soa_array_t *)xcalloc(1, 
 					sizeof(p_soa_array_t));
-	p_soa_var_t *start_soa = s->start_soa;
-
-	switch (degree) {
-	case 4:
-		s->max_arrays = 3;
-		start_soa[0].num_roots = 2;
-		start_soa[1].num_roots = 4;
-		start_soa[2].num_roots = 8;
-		break;
-
-	case 5:
-		s->max_arrays = 3;
-		start_soa[0].num_roots = 1;
-		start_soa[1].num_roots = 5;
-		start_soa[2].num_roots = 25;
-		break;
-
-	case 6:
-		s->max_arrays = 5;
-		start_soa[0].num_roots = 2;
-		start_soa[1].num_roots = 4;
-		start_soa[2].num_roots = 6;
-		start_soa[3].num_roots = 12;
-		start_soa[4].num_roots = 36;
-		break;
-
-	case 7: /* ;) */
-		s->max_arrays = 3;
-		start_soa[0].num_roots = 1;
-		start_soa[1].num_roots = 7;
-		start_soa[2].num_roots = 49;
-		break;
-	}
-	s->max_p_roots = start_soa[s->max_arrays - 1].num_roots;
-
-	for (i = 0; i < s->max_arrays; i++) {
-		p_soa_var_t *soa = s->start_soa + i;
-
-		soa->num_p = 0;
-		soa->num_p_alloc = 256;
-		soa->p = (uint32 *)xmalloc(soa->num_p_alloc * sizeof(uint32));
-		soa->start_roots = (uint64 *)xmalloc(soa->num_roots *
-					soa->num_p_alloc * sizeof(uint64));
-		soa->r.roots = xmalloc(soa->num_roots *
-					soa->num_p_alloc * sizeof(uint64));
-		CUDA_TRY(cuMemAlloc(&soa->dev_p, 
-					soa->num_p_alloc * 
-					sizeof(uint32)))
-		CUDA_TRY(cuMemAlloc(&soa->dev_start_roots, 
-					soa->num_p_alloc *
-					soa->num_roots * sizeof(uint64)))
-	}
-
+	p_soa_init(&s->soa16, sizeof(uint16));
+	p_soa_init(&s->soa32, sizeof(uint32));
 	return s;
 }
 
 static void
 p_soa_array_free(p_soa_array_t *s)
 {
-	uint32 i;
-
-	for (i = 0; i < s->max_arrays; i++) {
-		p_soa_var_t *soa = s->start_soa + i;
-
-		free(soa->p);
-		free(soa->start_roots);
-		free(soa->r.roots);
-		CUDA_TRY(cuMemFree(soa->dev_p))
-		CUDA_TRY(cuMemFree(soa->dev_start_roots))
-	}
-
+	p_soa_free(&s->soa16);
+	p_soa_free(&s->soa32);
 	free(s);
 }
 
 static void
-p_soa_array_reset(p_soa_array_t *s)
+p_soa_array_reset(p_soa_array_t *s, uint64 sieve_size)
+{
+	s->sieve_size = sieve_size;
+	s->soa16.num_p = s->soa32.num_p = 0;
+	s->soa16.num_roots = s->soa32.num_roots = 0;
+}
+
+static void
+p_soa_array_start(p_soa_array_t *s, CUstream stream)
+{
+	p_soa_copy(&s->soa16, stream);
+	p_soa_copy(&s->soa32, stream);
+}
+
+static void
+store_p_soa(uint64 p, uint32 num_roots, mpz_t *roots, void *extra)
 {
 	uint32 i;
-
-	s->num_arrays = 0;
-	s->pp_is_64 = 0;
-	for (i = 0; i < s->max_arrays; i++)
-		s->start_soa[i].num_p = 0;
-}
-
-static void
-p_soa_array_start(p_soa_array_t *s, uint32 pp_is_64,
-		  CUstream stream)
-{
-	uint32 i, j, k, m;
-	uint32 root_bytes = pp_is_64 ? sizeof(uint64) : sizeof(uint32);
-
-	for (i = j = 0; i < s->max_arrays; i++) {
-		p_soa_var_t *soa = s->start_soa + i;
-		uint32 num_p = soa->num_p;
-		uint32 num_roots = soa->num_roots;
-		uint64 *rs = soa->start_roots;
-		void *root_array = soa->r.roots;
-
-		if (num_p * num_roots < 50)
-			continue;
-
-		if (pp_is_64) {
-
-			if (num_roots == 1) {
-				root_array = rs;
-			}
-			else {
-				uint64 *rd = soa->r.roots64;
-
-				for (k = 0; k < num_p; k++) {
-					uint64 *rd2 = rd;
-
-					for (m = 0; m < num_roots; m++) {
-						*rd2 = rs[m];
-						rd2 += num_p;
-					}
-					rs += num_roots;
-					rd++;
-				}
-			}
-		}
-		else {
-			uint32 *rd = soa->r.roots32;
-
-			for (k = 0; k < num_p; k++) {
-				uint32 *rd2 = rd;
-
-				for (m = 0; m < num_roots; m++) {
-					*rd2 = (uint32)rs[m];
-					rd2 += num_p;
-				}
-				rs += num_roots;
-				rd++;
-			}
-		}
-
-		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_p, 
-				soa->p,
-				num_p * sizeof(uint32),
-				stream))
-		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_start_roots, 
-				root_array,
-				num_p * num_roots * root_bytes,
-				stream))
-		s->soa[j++] = soa;
-	}
-	s->num_arrays = j;
-	s->pp_is_64 = pp_is_64;
-}
-
-static void
-store_p_soa(uint32 p, uint32 num_roots, uint64 *roots, void *extra)
-{
-	uint32 i, j;
 	p_soa_array_t *s = (p_soa_array_t *)extra;
+	uint64 sieve_size = s->sieve_size;
 
-	for (i = 0; i < s->max_arrays; i++) {
+	if (p < 65536) {
+		p_soa_t *soa = &s->soa16;
+		uint32 curr_p = soa->num_p;
+		uint32 curr_roots = soa->num_roots;
+		uint32 pp, t0, t1, t2;
 
-		p_soa_var_t *soa = s->start_soa + i;
-		uint32 num_p;
+		p_soa_realloc_host(soa, num_roots);
 
-		if (soa->num_roots != num_roots)
-			continue;
+		/* form 2^32, 2^64, 2^96 and 2^160 mod p^2 */
 
-		num_p = soa->num_p;
+		pp = (uint32)p * (uint32)p;
+		t0 = -pp % pp;
+		t1 = mp_modmul_1(t0, t0, pp);
+		t2 = mp_modmul_1(t1, t1, pp);
 
-		if (soa->num_p_alloc == num_p) {
-			soa->num_p_alloc *= 2;
-			soa->p = (uint32 *)xrealloc(soa->p, soa->num_p_alloc *
-							sizeof(uint32));
-			soa->start_roots = (uint64 *)xrealloc(soa->start_roots,
-						soa->num_p_alloc *
-						num_roots *
-						sizeof(uint64));
-			soa->r.roots = xrealloc(soa->r.roots,
-						soa->num_p_alloc *
-						num_roots *
-						sizeof(uint64));
+		((uint16 *)soa->p)[curr_p] = (uint16)p;
+		((uint32 *)soa->mont_w)[curr_p] = montmul32_w(pp);
+		((uint32 *)soa->mont_r0)[curr_p] = t0;
+		((uint32 *)soa->mont_r1)[curr_p] = t1;
+		((uint32 *)soa->mont_r2)[curr_p] = mp_modmul_1(t1, t0, pp);
+		((uint32 *)soa->mont_r3)[curr_p] = mp_modmul_1(t2, t0, pp);
+		((uint32 *)soa->ss_mod_pp)[curr_p] = 
+					pp - (uint32)((sieve_size / 2) % pp);
 
-			CUDA_TRY(cuMemFree(soa->dev_p))
-			CUDA_TRY(cuMemFree(soa->dev_start_roots))
-			CUDA_TRY(cuMemAlloc(&soa->dev_p, 
-					soa->num_p_alloc * 
-					sizeof(uint32)))
-			CUDA_TRY(cuMemAlloc(&soa->dev_start_roots, 
-					soa->num_p_alloc *
-					soa->num_roots * sizeof(uint64)))
+		for (i = 0; i < num_roots; i++) {
+			soa->which_p[curr_roots + i] = curr_p;
+			((uint32 *)soa->roots)[curr_roots + i] = 
+					mpz_get_ui(roots[i]);
 		}
-
-		soa->p[num_p] = p;
-		for (j = 0; j < num_roots; j++)
-			soa->start_roots[num_p * num_roots + j] = roots[j];
 		soa->num_p++;
-		return;
+		soa->num_roots += num_roots;
+	}
+	else {
+		p_soa_t *soa = &s->soa32;
+		uint32 curr_p = soa->num_p;
+		uint32 curr_roots = soa->num_roots;
+		uint64 pp, t0, t1;
+
+		p_soa_realloc_host(soa, num_roots);
+
+		/* form 2^64, 2^128 and 2^192 mod p^2 */
+
+		pp = p * p;
+		t0 = -pp % pp;
+		t1 = mp_modmul_2(t0, t0, pp);
+
+		((uint32 *)soa->p)[curr_p] = (uint32)p;
+		((uint64 *)soa->mont_w)[curr_p] = montmul64_w(pp);
+		((uint64 *)soa->mont_r0)[curr_p] = t0;
+		((uint64 *)soa->mont_r1)[curr_p] = t1;
+		((uint64 *)soa->mont_r2)[curr_p] = 0;
+		((uint64 *)soa->mont_r3)[curr_p] = mp_modmul_2(t1, t0, pp);
+		((uint64 *)soa->ss_mod_pp)[curr_p] = 
+				pp - (sieve_size / 2) % pp;
+
+		for (i = 0; i < num_roots; i++) {
+			soa->which_p[curr_roots + i] = curr_p;
+			((uint64 *)soa->roots)[curr_roots + i] = 
+					gmp2uint64(roots[i]);
+		}
+		soa->num_p++;
+		soa->num_roots += num_roots;
 	}
 }
 
 /*------------------------------------------------------------------------*/
 
 typedef struct {
-	uint32 num_specialq;
-	uint32 max_specialq;
-	specialq_t *specialq;
-	CUdeviceptr dev_q;
+	uint32 num_q_alloc;
+	CUdeviceptr q;
+
+	uint32 num_roots_alloc;
+	CUdeviceptr which_q;
+	CUdeviceptr roots;
+} dev_q_soa_t;
+
+static void 
+dev_q_soa_free(dev_q_soa_t * soa) 
+{
+	CUDA_TRY(cuMemFree(soa->q))
+	CUDA_TRY(cuMemFree(soa->which_q))
+	CUDA_TRY(cuMemFree(soa->roots))
+}
+
+static void 
+dev_q_soa_realloc(dev_q_soa_t * soa, uint32 s0, 
+		uint32 s1, size_t sizeof_q) 
+{
+	size_t sizeof_root = 2 * sizeof_q;
+	if (soa->num_q_alloc < s0) {
+		soa->num_q_alloc = s0;
+		CUDA_TRY(cuMemFree(soa->q))
+		CUDA_TRY(cuMemAlloc(&soa->q, s0 * sizeof_root))
+	}
+	if (soa->num_roots_alloc < s1) {
+		soa->num_roots_alloc = s1;
+		CUDA_TRY(cuMemFree(soa->which_q))
+		CUDA_TRY(cuMemFree(soa->roots))
+		CUDA_TRY(cuMemAlloc(&soa->which_q, s1 * sizeof(uint32)))
+		CUDA_TRY(cuMemAlloc(&soa->roots, s1 * sizeof_root))
+	}
+}
+
+/*------------------------------------------------------------------------*/
+typedef struct {
+	size_t sizeof_q;
+
+	uint32 num_q;
+	uint32 num_q_alloc;
+	void * q;
+
+	uint32 num_roots;
+	uint32 num_roots_alloc;
+	uint32 * which_q;
+	void * roots;
+
+	dev_q_soa_t dev_soa;
+} q_soa_t;
+
+static void
+q_soa_init(q_soa_t * soa, size_t sizeof_q)
+{
+	uint32 t0 = 1000;
+	uint32 t1 = 5000;
+	size_t sizeof_root = 2 * sizeof_q;
+
+	soa->sizeof_q = sizeof_q;
+	soa->num_q_alloc = t0;
+	soa->q = xmalloc(t0 * sizeof_q);
+
+	soa->num_roots_alloc = t1;
+	soa->which_q = (uint32 *)xmalloc(t1 * sizeof(uint32));
+	soa->roots = xmalloc(t1 * sizeof_root);
+}
+
+static void
+q_soa_free(q_soa_t * soa)
+{
+	free(soa->q);
+	free(soa->which_q);
+	free(soa->roots);
+	dev_q_soa_free(&soa->dev_soa);
+}
+
+static void
+q_soa_copy(q_soa_t * soa, CUstream stream)
+{
+	if (soa->num_q) {
+		size_t sizeof_root = 2 * soa->sizeof_q;
+		dev_q_soa_realloc(&soa->dev_soa, soa->num_q_alloc,
+				soa->num_roots_alloc, soa->sizeof_q);
+
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.q, soa->q,
+				soa->num_q * soa->sizeof_q, stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.which_q, soa->which_q,
+				soa->num_roots * sizeof(uint32), stream))
+		CUDA_TRY(cuMemcpyHtoDAsync(soa->dev_soa.roots, soa->roots,
+				soa->num_roots * sizeof_root, stream))
+	}
+}
+
+static void
+q_soa_realloc_host(q_soa_t * soa, uint32 num_roots)
+{
+	uint32 curr_q = soa->num_q;
+	uint32 curr_roots = soa->num_roots;
+	size_t sizeof_root = 2 * soa->sizeof_q;
+
+	if (curr_q >= soa->num_q_alloc) {
+		uint32 s0 = 2 * soa->num_q_alloc;
+		soa->num_q_alloc = s0;
+		soa->q = xrealloc(soa->q, s0 * soa->sizeof_q);
+	}
+	if (curr_roots + num_roots >= soa->num_roots_alloc) {
+		uint32 s0 = 2 * (curr_roots + num_roots);
+		soa->num_roots_alloc = s0;
+		soa->which_q = (uint32 *)xrealloc(soa->which_q,
+					s0 * sizeof(uint32));
+		soa->roots = xrealloc(soa->roots, s0 * sizeof_root);
+	}
+}
+
+/*------------------------------------------------------------------------*/
+typedef struct {
+	q_soa_t soa32;
+	q_soa_t soa64;
 } specialq_array_t;
 
 static specialq_array_t *
 specialq_array_init(void)
 {
-	specialq_array_t *q_array = (specialq_array_t *)xcalloc(1,
+	specialq_array_t *sq = (specialq_array_t *)xcalloc(1,
 					sizeof(specialq_array_t));
 
-	q_array->max_specialq = 512;
-	q_array->specialq = (specialq_t *)xmalloc(q_array->max_specialq *
-						sizeof(specialq_t));
-	CUDA_TRY(cuMemAlloc(&q_array->dev_q,
-				q_array->max_specialq * 
-				sizeof(specialq_t)))
-	return q_array;
+	q_soa_init(&sq->soa32, sizeof(uint32));
+	q_soa_init(&sq->soa64, sizeof(uint64));
+	return sq;
 }
 
 static void
-specialq_array_free(specialq_array_t *q_array)
+specialq_array_free(specialq_array_t *sq)
 {
-	CUDA_TRY(cuMemFree(q_array->dev_q))
-	free(q_array->specialq);
-	free(q_array);
+	q_soa_free(&sq->soa32);
+	q_soa_free(&sq->soa64);
+	free(sq);
 }
 
 static void
-specialq_array_reset(specialq_array_t *q_array)
+specialq_array_reset(specialq_array_t *sq)
 {
-	q_array->num_specialq = 0;
+	sq->soa32.num_q = 0; sq->soa64.num_q = 0;
+	sq->soa32.num_roots = 0; sq->soa64.num_roots = 0;
 }
 
 static void
-specialq_array_nextbatch(specialq_array_t *q_array, 
-			uint32 num_removed)
-{
-	uint32 new_size;
-
-	if (num_removed >= q_array->num_specialq) {
-		q_array->num_specialq = 0;
-		return;
-	}
-
-	new_size = q_array->num_specialq - num_removed;
-	memmove(q_array->specialq, 
-		q_array->specialq + num_removed,
-		new_size * sizeof(specialq_t));
-	q_array->num_specialq = new_size;
-}
-
-static void
-specialq_array_start(specialq_array_t *q_array, 
-			uint32 num_specialq,
-			CUstream stream)
-{
-	CUDA_TRY(cuMemcpyHtoDAsync(q_array->dev_q,
-			q_array->specialq,
-			num_specialq * sizeof(specialq_t),
-			stream))
-}
-
-static void
-store_specialq(uint32 q, uint32 num_roots, uint64 *roots, void *extra)
+store_specialq(uint64 q, uint32 num_roots, mpz_t *roots, void *extra)
 {
 	uint32 i;
-	uint64 q2 = (uint64)q * q;
-	specialq_array_t *q_array = (specialq_array_t *)extra;
+	specialq_array_t *sq = (specialq_array_t *)extra;
 
-	if (q_array->num_specialq + num_roots >= q_array->max_specialq) {
+	if (q < ((uint64)1 << 32)) {
+		q_soa_t * soa = &sq->soa32;
+		uint32 curr_q = soa->num_q;
+		uint32 curr_roots = soa->num_roots;
 
-		q_array->max_specialq *= 2;
-		q_array->specialq = (specialq_t *)xrealloc(
-						q_array->specialq,
-						q_array->max_specialq *
-						sizeof(specialq_t));
-		CUDA_TRY(cuMemFree(q_array->dev_q))
-		CUDA_TRY(cuMemAlloc(&q_array->dev_q,
-					q_array->max_specialq * 
-					sizeof(specialq_t)))
+		q_soa_realloc_host(soa, num_roots);
+
+		for (i = 0; i < num_roots; i++) {
+			((uint64 *)soa->roots)[curr_roots + i] =
+					gmp2uint64(roots[i]);
+			soa->which_q[curr_roots + i] = curr_q;
+		}
+
+		((uint32 *)soa->q)[curr_q] = (uint32)q;
+		soa->num_q++;
+		soa->num_roots += num_roots;
 	}
+	else {
+		q_soa_t * soa = &sq->soa64;
+		uint32 curr_q = soa->num_q;
+		uint32 curr_roots = soa->num_roots;
 
-	for (i = 0; i < num_roots; i++) {
-		specialq_t *s = q_array->specialq + 
-				q_array->num_specialq + i;
+		q_soa_realloc_host(soa, num_roots);
 
-		s->p = q;
-		s->pp = q2;
-		s->root = roots[i];
+		memset((uint128 *)(soa->roots) + curr_roots, 
+			0, num_roots * sizeof(uint128));
+		for (i = 0; i < num_roots; i++) {
+			mpz_export(((uint128 *)soa->roots)[curr_roots + i].w, 
+					NULL, -1, sizeof(uint32), 0, 0, roots[i]);
+			soa->which_q[curr_roots + i] = curr_q;
+		}
+
+		((uint64 *)soa->q)[curr_q] = q;
+		soa->num_q++;
+		soa->num_roots += num_roots;
 	}
-
-	q_array->num_specialq += num_roots;
 }
 
+/*------------------------------------------------------------------------*/
 typedef struct {
 
 	CUcontext gpu_context;
 	CUmodule gpu_module;
-
-	void *sieve_p_fb;
-	void *sieve_q_fb;
 
 	p_soa_array_t *p_array;
 	specialq_array_t *q_array;
 
 	CUstream stream;
 
-	uint32 num_entries;
-
 	gpu_launch_t *launch;
 
-	CUdeviceptr gpu_p_array;
-	CUdeviceptr gpu_p_array_scratch;
+	uint32 num_gpu_arrays_alloc;
+	CUdeviceptr gpu_array_size;
 
-	CUdeviceptr gpu_root_array;
-	CUdeviceptr gpu_root_array_scratch;
+	size_t indata_alloc;
+	CUdeviceptr gpu_all_indata;
+	CUdeviceptr gpu_key;
+	CUdeviceptr gpu_key_prefix;
+	CUdeviceptr gpu_data;
+	CUdeviceptr gpu_pass1_scratch;
+
+	size_t collision_scratch_alloc;
+	CUdeviceptr gpu_collision_scratch;
 
 	CUdeviceptr gpu_found_array;
 	found_t *found_array;
 
-	void * sort_engine;
-
 	CUevent start_event;
 	CUevent end_event;
+#ifdef GPU_DEBUG
+	CUevent debug_start_event;
+	CUevent debug_end_event;
+#endif
 	double gpu_elapsed;
-	double cumulative_elapsed;
 
 } device_thread_data_t;
 
 typedef struct {
 
-	msieve_obj *obj;
-
-	poly_search_t *poly;
-
 	gpu_info_t *gpu_info;
 
-	libhandle_t sort_engine_handle;
-	sort_engine_init_func sort_engine_init;
-	sort_engine_free_func sort_engine_free;
-	sort_engine_run_func sort_engine_run;
-
-	size_t max_sort_entries32;
-	size_t max_sort_entries64;
-
-	uint32 num_threads;
-	device_thread_data_t *threads;
-
-	struct threadpool *gpu_threadpool;
-	struct threadpool *stage2_threadpool;
-
+	size_t max_collision_workspace;
 } device_data_t;
 
 /*------------------------------------------------------------------------*/
-/* infrastructure for submitting stage 1 hits to the stage 2 thread pool */
-
-typedef struct {
-	stage1_callback_t callback;
-	void *callback_data;
-
-	mpz_t ad;
-	mpz_t p;
-	mpz_t m;
-
-} stage1_hit_data_t;
-
 static void
-stage1_hit_free(void *data, int threadid)
-{
-	stage1_hit_data_t *hit_data = (stage1_hit_data_t *)data;
-
-	mpz_clear(hit_data->ad);
-	mpz_clear(hit_data->p);
-	mpz_clear(hit_data->m);
-	free(hit_data);
-}
-
-static void
-stage1_hit_run(void *data, int threadid)
-{
-	stage1_hit_data_t *hit_data = (stage1_hit_data_t *)data;
-
-	hit_data->callback(hit_data->ad,
-			   hit_data->p,
-			   hit_data->m,
-			   hit_data->callback_data);
-}
-
-static void
-check_found_array(poly_coeff_t *c, device_data_t *d,
-			device_thread_data_t *t)
+check_found_array(task_data_t *task, 
+		uint32 threadid, 
+		q_soa_t * q_soa)
 {
 	uint32 i;
 	uint32 found_array_size;
+	stage1_sieve_data_t *d = task->d;
+	stage1_sieve_thread_data_t *t0 = d->threads + threadid;
+	device_thread_data_t *t = (device_thread_data_t *)t0->hw_thread_data;
 	found_t *found_array = t->found_array;
+	int64 sieve_size = (int64)t->p_array->sieve_size;
 
 	CUDA_TRY(cuMemcpyDtoHAsync(found_array, t->gpu_found_array,
 			FOUND_ARRAY_SIZE * sizeof(found_t), t->stream))
@@ -536,7 +614,7 @@ check_found_array(poly_coeff_t *c, device_data_t *d,
 	CUDA_TRY(cuStreamSynchronize(t->stream))
 
 	found_array_size = MIN(FOUND_ARRAY_SIZE - 1,
-				found_array[0].p1);
+				*(uint32 *)found_array);
 
 	if (found_array_size == 0)
 		return;
@@ -545,552 +623,772 @@ check_found_array(poly_coeff_t *c, device_data_t *d,
 	CUDA_TRY(cuMemsetD8Async(t->gpu_found_array, 0, 
 				sizeof(found_t), t->stream))
 
-	for (i = 1; i <= found_array_size; i++) {
-		found_t *found = found_array + i;
-		uint32 p1 = found->p1;
-		uint32 p2 = found->p2;
-		uint32 q = found->q;
-		uint64 qroot = found->qroot;
-		int64 offset = found->offset;
+	for (i = 0; i < found_array_size; i++) {
+		found_t *f = found_array + i + 1;
+		int64 res = (int64)(f->offset) - sieve_size / 2;
+		uint64 p = (uint64)f->p1 * f->p2;
+		uint32 which_qroot = f->which_qroot;
+		uint32 which_q = q_soa->which_q[which_qroot];
+		uint64 q;
+		uint128 qroot;
 
-		double dp = (double)q * p1 * p2;
-		double coeff = c->m0 * fabs((double)qroot + 
-					(double)offset * q * q) /
-					(dp * dp);
+		if (q_soa->sizeof_q == 4) {
+			uint64 root64 = ((uint64 *)q_soa->roots)[which_qroot];
 
-		if (coeff <= c->coeff_max &&
-		    handle_collision(c, (uint64)p1 * p2, q,
-					qroot, offset) != 0) {
-
-			/* submit the hit to the stage 2 thread pool */
-
-			task_control_t task_control;
-			stage1_hit_data_t *hit_data = (stage1_hit_data_t *)
-						xmalloc(sizeof(stage1_hit_data_t));
-
-			hit_data->callback = d->poly->callback;
-			hit_data->callback_data = d->poly->callback_data;
-			mpz_init_set(hit_data->ad, c->high_coeff);
-			mpz_init_set(hit_data->p, c->p);
-			mpz_init_set(hit_data->m, c->m);
-
-			task_control.init = NULL;
-			task_control.run = stage1_hit_run;
-			task_control.shutdown = stage1_hit_free;
-			task_control.data = hit_data;
-
-			threadpool_add_task(d->stage2_threadpool,
-						&task_control, 1);
+			q = ((uint32 *)q_soa->q)[which_q];
+			qroot.w[0] = (uint32)root64;
+			qroot.w[1] = (uint32)(root64 >> 32);
+			qroot.w[2] = qroot.w[3] = 0;
 		}
+		else {
+			q = ((uint64 *)q_soa->q)[which_q];
+			qroot = ((uint128 *)q_soa->roots)[which_qroot];
+		}
+		handle_collision(task, p, q, qroot, res);
 	}
 }
 
-#define MAX_SPECIAL_Q ((uint32)(-1))
-#define MAX_OTHER ((uint32)1 << 27)
+#ifdef GPU_DEBUG  /*------------------------------------------------------*/
+
+#endif  /*------------------------------------------------------*/
+
+/*------------------------------------------------------------------------*/
+static void
+handle_batch_invert(p_soa_t * p_soa, 
+		q_soa_t * q_soa,
+		gpu_launch_t * gpu_kernel,
+		uint32 target_blocks,
+		CUstream stream)
+{
+	/* handle batch inversion, computing inv(q^2) mod p^2 */
+
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = MIN(TRANSFORM_NUM_THREADS, 
+				gpu_kernel->threads_per_block);
+	uint32 num_p = p_soa->num_p;
+	uint32 num_q = q_soa->num_q;
+	uint32 blocks_x = (num_p + threads_x - 1) / threads_x;
+	uint32 blocks_y = 1;
+	uint32 q_batch = num_q;
+
+	/* make sure there is GPU memory allocated to receive
+	   num_p * num_q inverse results; pad the size to 
+	   attempt to only do this once */
+
+	if (p_soa->dev_soa.num_inv_alloc < num_p * num_q) {
+		uint32 t0 = num_p * (num_q * 13 / 10);
+
+		p_soa->dev_soa.num_inv_alloc = t0;
+		CUDA_TRY(cuMemFree(p_soa->dev_soa.q_inv))
+		CUDA_TRY(cuMemFree(p_soa->dev_soa.scratch))
+		CUDA_TRY(cuMemAlloc(&p_soa->dev_soa.q_inv,
+				t0 * 2 * p_soa->sizeof_p))
+		CUDA_TRY(cuMemAlloc(&p_soa->dev_soa.scratch,
+				t0 * 2 * p_soa->sizeof_p))
+	}
+
+	/* we start by assuming each CUDA thread handles all q
+	   for a single p, and leave that alone if the resulting
+	   number of blocks will occupy the GPU sufficiently.
+	   When there are too few p for that to happen, reduce
+	   the number of q per thread with a floor that tries
+	   to keep the batch inversion efficient */
+
+	blocks_x = MIN(blocks_x, 1000);
+	blocks_x = MAX(blocks_x, 1);
+	if (blocks_x * blocks_y < target_blocks) {
+		uint32 target_y = MAX(1, target_blocks / blocks_x);
+
+		q_batch = MAX(10, num_q / target_y);
+		q_batch = MIN(SPECIALQ_BATCH_SIZE, q_batch);
+		blocks_y = (num_q + q_batch - 1) / q_batch;
+
+		/* avoid making the last y block too small */
+		if (blocks_y > 1) {
+			uint32 rem = num_q % q_batch;
+			if (rem > 0 && rem < q_batch / 2) {
+				q_batch += (q_batch / 2) / 
+					(blocks_y - 1);
+				blocks_y = (num_q + q_batch - 1) / 
+					q_batch;
+			}
+		}
+	}
+
+	/* format kernel arguments and launch */
+
+	args[0] = &p_soa->dev_soa.p;
+	args[1] = &p_soa->dev_soa.mont_w;
+	args[2] = &p_soa->dev_soa.mont_r1;
+
+	/* pick the constant that will make Montgomery remainder
+	   operations work given the selected operand sizes. The GPU
+	   kernel needs to compute q mod p^2, and when q and p^2
+	   have the same number of 32-bit words the mod operation is a 
+	   single Montgomery multiply. When q has more words 
+	   than p^2 then we need a different constant for the 
+	   multi-word Montgomery modulo operation */
+
+	switch (q_soa->sizeof_q << 3 | p_soa->sizeof_p) {
+	case 4 << 3 | 2: args[3] = &p_soa->dev_soa.mont_r0; break;
+	case 4 << 3 | 4: args[3] = &p_soa->dev_soa.mont_r0; break;
+	case 8 << 3 | 2: args[3] = &p_soa->dev_soa.mont_r2; break;
+	case 8 << 3 | 4: args[3] = &p_soa->dev_soa.mont_r0; break;
+	default:
+		printf("unsupported operand sizes\n");
+		exit(-1);
+	}
+	args[4] = &q_soa->dev_soa.q;
+	args[5] = &p_soa->dev_soa.q_inv;
+	args[6] = &p_soa->dev_soa.scratch;
+	args[7] = &q_batch;
+	args[8] = &num_p;
+	args[9] = &num_q;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		blocks_x, blocks_y, 1, threads_x, 1, 1, 
+		0, stream, args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("p%lu %u, q %u x %u x %u roots, threads %u, blocks %u x %u\n", 
+			8 * p_soa->sizeof_p, num_p, num_q, 
+			q_batch, q_soa->num_roots,
+			threads_x, blocks_y, blocks_x);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+handle_transform(p_soa_t * p_soa, 
+		q_soa_t * q_soa,
+		gpu_launch_t * gpu_kernel,
+		uint32 qroot_batch_start,
+		uint32 qroot_batch_size,
+		uint32 max_out_array_size,
+		uint64 sieve_size,
+		uint32 target_blocks,
+		device_thread_data_t *t)
+{
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = TRANSFORM_NUM_THREADS; 
+	uint32 num_proots = p_soa->num_roots;
+	uint32 blocks_x = (num_proots + threads_x - 1) / threads_x;
+	uint32 blocks_y = 1;
+	uint32 arrays_per_block = qroot_batch_size;
+
+	/* we start by assuming each CUDA thread handles all 
+	   the q roots for a single p root, and leave that alone 
+	   if the resulting number of blocks will occupy the 
+	   GPU sufficiently.  When there are too few p roots 
+	   for that to happen, reduce the number of q roots per 
+	   thread */
+
+	blocks_x = MIN(blocks_x, 1000);
+	blocks_x = MAX(blocks_x, 1);
+	if (blocks_x * blocks_y < target_blocks) {
+		uint32 target_y = MAX(1, target_blocks / blocks_x);
+
+		arrays_per_block = MAX(5, qroot_batch_size / target_y);
+		arrays_per_block = MIN(SPECIALQ_BATCH_SIZE, 
+					arrays_per_block);
+		blocks_y = (qroot_batch_size + arrays_per_block - 1) / 
+				arrays_per_block;
+
+		/* avoid making the last y block too small */
+		if (blocks_y > 1) {
+			uint32 rem = qroot_batch_size % arrays_per_block;
+			if (rem > 0 && rem < arrays_per_block / 2) {
+				arrays_per_block += (arrays_per_block / 2) / 
+						(blocks_y - 1);
+				blocks_y = (qroot_batch_size + 
+						arrays_per_block - 1) / 
+						arrays_per_block;
+			}
+		}
+	}
+
+	/* format kernel arguments and launch */
+
+	args[0] = &p_soa->dev_soa.p;
+	args[1] = &p_soa->dev_soa.mont_w;
+
+	/* pick the constant that will make Montgomery remainder
+	   operations work given the selected operand sizes. The GPU
+	   kernel must compute q_root mod p^2, where q_root is
+	   bounded by q^2. When this has the same number of 32-bit
+	   words as p^2 the modulo operation is a single Montgomery
+	   multiply, otherwise (3 cases out of 4) we need multi-
+	   digit Montgomery modular reduction, and the constant
+	   depends on how many 32-bit or 64-bit words q_root needs */
+
+	switch (q_soa->sizeof_q << 3 | p_soa->sizeof_p) {
+	case 4 << 3 | 2: args[2] = &p_soa->dev_soa.mont_r2; break;
+	case 4 << 3 | 4: args[2] = &p_soa->dev_soa.mont_r0; break;
+	case 8 << 3 | 2: args[2] = &p_soa->dev_soa.mont_r3; break;
+	case 8 << 3 | 4: args[2] = &p_soa->dev_soa.mont_r3; break;
+	default:
+		printf("unsupported operand sizes\n");
+		exit(-1);
+	}
+	args[3] = &p_soa->dev_soa.ss_mod_pp;
+	args[4] = &p_soa->dev_soa.q_inv;
+	args[5] = &p_soa->dev_soa.which_p;
+	args[6] = &p_soa->dev_soa.roots;
+	args[7] = &q_soa->dev_soa.which_q;
+	args[8] = &q_soa->dev_soa.roots;
+	args[9] = &qroot_batch_start;
+	args[10] = &sieve_size;
+	args[11] = &p_soa->num_p;
+	args[12] = &num_proots;
+	args[13] = &qroot_batch_size;
+	args[14] = &t->gpu_array_size;
+	args[15] = &t->gpu_key;
+	args[16] = &t->gpu_data;
+	args[17] = &max_out_array_size;
+	args[18] = &arrays_per_block;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		blocks_x, blocks_y, 1, threads_x, 1, 1, 
+		0, t->stream, args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("p%luq%lu p roots %u q roots %u-%u, blocks %u x %u qbatch %u\n", 
+			8 * p_soa->sizeof_p, 8 * q_soa->sizeof_q,
+			num_proots, qroot_batch_start, 
+			qroot_batch_start + qroot_batch_size, 
+			blocks_y, blocks_x, arrays_per_block);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+handle_collision_search(
+	uint32 qroot_batch_start,
+	uint32 qroot_batch_size,
+	uint32 max_out_array_size,
+	gpu_launch_t * gpu_kernel,
+	uint32 target_blocks,
+	device_thread_data_t *t)
+{
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = TRANSFORM_NUM_THREADS; 
+	uint32 blocks_x, blocks_y;
+	uint32 arrays_per_block;
+
+	blocks_x = 1;
+	blocks_y = MIN(target_blocks, qroot_batch_size);
+	arrays_per_block = (qroot_batch_size + 
+			blocks_y - 1) / blocks_y;
+
+	if (blocks_x * blocks_y < target_blocks) {
+		uint32 target_y = MAX(1, target_blocks / blocks_x);
+
+		arrays_per_block = MAX(5, qroot_batch_size / target_y);
+		arrays_per_block = MIN(SPECIALQ_BATCH_SIZE, 
+					arrays_per_block);
+		blocks_y = (qroot_batch_size + arrays_per_block - 1) / 
+				arrays_per_block;
+
+		/* avoid making the last y block too small */
+		if (blocks_y > 1) {
+			uint32 rem = qroot_batch_size % arrays_per_block;
+			if (rem > 0 && rem < arrays_per_block / 2) {
+				arrays_per_block += (arrays_per_block / 2) / 
+						(blocks_y - 1);
+				blocks_y = (qroot_batch_size + 
+						arrays_per_block - 1) / 
+						arrays_per_block;
+			}
+		}
+	}
+
+	/* format kernel args and launch */
+
+	args[0] = &t->gpu_key;
+	args[1] = &t->gpu_data;
+	args[2] = &t->gpu_key_prefix;
+	args[3] = &qroot_batch_start;
+	args[4] = &max_out_array_size;
+	args[5] = &t->gpu_array_size;
+	args[6] = &qroot_batch_size;
+	args[7] = &arrays_per_block;
+	args[8] = &t->gpu_found_array;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		blocks_x, blocks_y, 1, threads_x, 1, 1, 
+		0, t->stream, args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("collision: %u arrays of %u keys, blocks %u x %u qbatch %u\n", 
+		qroot_batch_size, max_out_array_size,
+		blocks_y, blocks_x, arrays_per_block);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+handle_bucket_pass1(
+	uint32 qroot_batch_size,
+	uint32 max_out_array_size,
+	uint32 num_subarrays,
+	uint32 bucket_bits,
+	gpu_launch_t * gpu_kernel,
+	uint32 target_blocks,
+	device_thread_data_t *t)
+{
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = TRANSFORM_NUM_THREADS; 
+	uint32 blocks_x, blocks_y;
+	uint32 arrays_per_block;
+
+	blocks_x = num_subarrays;
+	blocks_y = 1;
+	arrays_per_block = qroot_batch_size;
+
+	if (blocks_x * blocks_y < target_blocks) {
+		uint32 target_y = MAX(1, target_blocks / blocks_x);
+
+		arrays_per_block = MAX(5, qroot_batch_size / target_y);
+		arrays_per_block = MIN(SPECIALQ_BATCH_SIZE, 
+					arrays_per_block);
+		blocks_y = (qroot_batch_size + arrays_per_block - 1) / 
+				arrays_per_block;
+
+		/* avoid making the last y block too small */
+		if (blocks_y > 1) {
+			uint32 rem = qroot_batch_size % arrays_per_block;
+			if (rem > 0 && rem < arrays_per_block / 2) {
+				arrays_per_block += (arrays_per_block / 2) / 
+						(blocks_y - 1);
+				blocks_y = (qroot_batch_size + 
+						arrays_per_block - 1) / 
+						arrays_per_block;
+			}
+		}
+	}
+
+	/* format kernel args and launch */
+
+	args[0] = &t->gpu_key;
+	args[1] = &t->gpu_data;
+	args[2] = &t->gpu_key_prefix;
+	args[3] = &t->gpu_pass1_scratch;
+	args[4] = &t->gpu_collision_scratch;
+	args[5] = &t->gpu_array_size;
+	args[6] = &max_out_array_size;
+	args[7] = &bucket_bits;
+	args[8] = &qroot_batch_size;
+	args[9] = &arrays_per_block;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		blocks_x, blocks_y, 1, threads_x, 1, 1, 
+		sizeof(uint32) << bucket_bits, t->stream, 
+		args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("bucket_pass1: %u arrays of %u keys, blocks %u x %u qbatch %u\n", 
+		qroot_batch_size, max_out_array_size,
+		blocks_y, blocks_x, arrays_per_block);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+handle_transpose(
+	uint32 qroot_batch_size,
+	uint32 num_subarrays,
+	uint32 bucket_bits,
+	gpu_launch_t * gpu_kernel,
+	uint32 target_blocks,
+	device_thread_data_t *t)
+{
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = TRANSFORM_NUM_THREADS; 
+	uint32 num_buckets = 1 << bucket_bits;
+	CUdeviceptr res = t->gpu_collision_scratch + 
+			num_buckets * num_subarrays * 
+			qroot_batch_size * sizeof(uint32);
+	
+
+	/* format kernel args and launch */
+
+	args[0] = &t->gpu_collision_scratch;
+	args[1] = &res;
+	args[2] = &num_subarrays;
+	args[3] = &num_buckets;
+	args[4] = &qroot_batch_size;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		target_blocks, 1, 1, threads_x, 1, 1, 
+		0, t->stream, args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("transpose: %u arrays of %u x %u\n",
+		qroot_batch_size, num_subarrays, num_buckets);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+handle_bucket_pass2(
+	uint32 qroot_batch_start,
+	uint32 qroot_batch_size,
+	uint32 max_out_array_size,
+	uint32 num_subarrays,
+	uint32 bucket_bits,
+	gpu_launch_t * gpu_kernel,
+	uint32 target_blocks,
+	device_thread_data_t *t)
+{
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = TRANSFORM_NUM_THREADS; 
+	uint32 blocks_x, blocks_y;
+	uint32 arrays_per_block;
+	uint32 num_buckets = 1 << bucket_bits;
+
+	CUdeviceptr xpose_array = t->gpu_collision_scratch + 
+					sizeof(uint32) * num_buckets * 
+					num_subarrays * qroot_batch_size;
+	CUdeviceptr overflow_array = xpose_array + 
+					sizeof(uint32) * num_buckets * 
+					num_subarrays * qroot_batch_size;
+
+	blocks_x = num_buckets;
+	blocks_y = 1;
+	arrays_per_block = qroot_batch_size;
+
+	if (blocks_x * blocks_y < target_blocks) {
+		uint32 target_y = MAX(1, target_blocks / blocks_x);
+
+		arrays_per_block = MAX(5, qroot_batch_size / target_y);
+		arrays_per_block = MIN(SPECIALQ_BATCH_SIZE, 
+					arrays_per_block);
+		blocks_y = (qroot_batch_size + arrays_per_block - 1) / 
+				arrays_per_block;
+
+		/* avoid making the last y block too small */
+		if (blocks_y > 1) {
+			uint32 rem = qroot_batch_size % arrays_per_block;
+			if (rem > 0 && rem < arrays_per_block / 2) {
+				arrays_per_block += (arrays_per_block / 2) / 
+						(blocks_y - 1);
+				blocks_y = (qroot_batch_size + 
+						arrays_per_block - 1) / 
+						arrays_per_block;
+			}
+		}
+	}
+
+	/* format kernel args and launch */
+
+	args[0] = &t->gpu_key;
+	args[1] = &t->gpu_data;
+	args[2] = &t->gpu_key_prefix;
+	args[3] = &t->gpu_pass1_scratch;
+	args[4] = &xpose_array;
+	args[5] = &overflow_array;
+	args[6] = &max_out_array_size;
+	args[7] = &num_subarrays;
+	args[8] = &bucket_bits;
+	args[9] = &qroot_batch_size;
+	args[10] = &arrays_per_block;
+	args[11] = &qroot_batch_start;
+	args[12] = &t->gpu_found_array;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		blocks_x, blocks_y, 1, threads_x, 1, 1, 
+		0, t->stream, args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("bucket_pass2: %u arrays of %u keys, blocks %u x %u qbatch %u\n", 
+		qroot_batch_size, max_out_array_size,
+		blocks_y, blocks_x, arrays_per_block);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+handle_final(
+	uint32 qroot_batch_start,
+	uint32 qroot_batch_size,
+	uint32 max_out_array_size,
+	uint32 key_bits,
+	uint32 target_blocks,
+	device_data_t * dd,
+	device_thread_data_t *t)
+{
+	float elapsed_ms;
+	uint32 bucket_bits = 0;
+	uint32 kernel;
+
+	if (key_bits <= 32) {
+		kernel = GPU_BUCKET_PASS1_32;
+		if (max_out_array_size < 4000) {
+			kernel = GPU_COLLISION_UNSORT32_SMALL;
+		}
+		else if (dd->gpu_info->compute_version_major >= 7 &&
+			max_out_array_size < 30000) {
+			kernel = GPU_COLLISION_UNSORT32_LARGE;
+		}
+		else {
+			if (max_out_array_size < 15000)
+				bucket_bits = 4;
+			else if (max_out_array_size < 40000)
+				bucket_bits = 5;
+			else if (max_out_array_size < 100000)
+				bucket_bits = 6;
+			else if (max_out_array_size < 250000)
+				bucket_bits = 7;
+			else if (max_out_array_size < 550000)
+				bucket_bits = 8;
+			else 
+				bucket_bits = 9;
+		}
+	}
+	else {
+		kernel = GPU_BUCKET_PASS1_64;
+		if (max_out_array_size < 15000)
+			bucket_bits = 4;
+		else if (max_out_array_size < 40000)
+			bucket_bits = 5;
+		else if (max_out_array_size < 100000)
+			bucket_bits = 6;
+		else if (max_out_array_size < 250000)
+			bucket_bits = 7;
+		else if (max_out_array_size < 550000)
+			bucket_bits = 8;
+		else 
+			bucket_bits = 9;
+	}
+
+	if (bucket_bits) {
+		uint32 num_buckets = 1 << bucket_bits;
+		uint32 subarray_size = 32 * num_buckets;
+		uint32 num_subarrays = (max_out_array_size + 
+					subarray_size - 1) / subarray_size;
+
+		num_subarrays = MIN(num_subarrays, 254); /* limit in GPU code */
+
+		/* allocate scratch space if necessary */
+
+		size_t xpose_size = sizeof(uint32) * num_subarrays * 
+					num_buckets * qroot_batch_size * 2;
+		size_t pass2_overflow_size = sizeof(uint32) * OVERFLOW_LIST_SIZE * 
+					num_buckets * qroot_batch_size;
+		size_t scratch_size = xpose_size + pass2_overflow_size;
+
+		if (t->collision_scratch_alloc < scratch_size) {
+			t->collision_scratch_alloc = scratch_size * 11 / 10;
+			CUDA_TRY(cuMemFree(t->gpu_collision_scratch))
+			CUDA_TRY(cuMemAlloc(&t->gpu_collision_scratch,
+					t->collision_scratch_alloc))
+		}
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
+#endif
+		handle_bucket_pass1(qroot_batch_size, 
+				max_out_array_size, 
+				num_subarrays,
+				bucket_bits, 
+				t->launch + kernel, 
+				target_blocks, t);
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
+		CUDA_TRY(cuEventSynchronize(t->debug_end_event))
+		CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
+				t->debug_start_event, t->debug_end_event))
+		printf("bucket1 %.3f ms\n", elapsed_ms);
+		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
+#endif
+
+		handle_transpose(qroot_batch_size, 
+				num_subarrays,
+				bucket_bits, 
+				t->launch + GPU_TRANSPOSE_32,
+				target_blocks, t);
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
+		CUDA_TRY(cuEventSynchronize(t->debug_end_event))
+		CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
+				t->debug_start_event, t->debug_end_event))
+		printf("xpose %.3f ms\n", elapsed_ms);
+		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
+#endif
+
+		handle_bucket_pass2(qroot_batch_start, 
+				qroot_batch_size, 
+				max_out_array_size, 
+				num_subarrays,
+				bucket_bits, 
+				t->launch + ((kernel == GPU_BUCKET_PASS1_32) ?
+					GPU_BUCKET_PASS2_32 : 
+					GPU_BUCKET_PASS2_64),
+				target_blocks, t);
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
+		CUDA_TRY(cuEventSynchronize(t->debug_end_event))
+		CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
+				t->debug_start_event, t->debug_end_event))
+		printf("bucket2 %.3f ms\n", elapsed_ms);
+//		check_bucket2(qroot_batch_size, num_subarrays,
+//				bucket_bits, t);
+#endif
+	}
+	else {
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
+#endif
+		handle_collision_search(qroot_batch_start,
+				qroot_batch_size, max_out_array_size, 
+				t->launch + kernel, target_blocks, t);
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
+		CUDA_TRY(cuEventSynchronize(t->debug_end_event))
+		CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
+				t->debug_start_event, t->debug_end_event))
+		printf("collision %.3f ms\n", elapsed_ms);
+#endif
+	}
+}
 
 /*------------------------------------------------------------------------*/
 static uint32
-handle_special_q_batch(msieve_obj *obj, device_data_t *d, 
-			device_thread_data_t *t, uint32 num_specialq,
-		       	uint32 shift, uint32 key_bits, uint32 num_aprog_vals)
+handle_special_q_batch(task_data_t *task, uint32 threadid,
+		q_soa_t * q_soa, uint32 qroot_batch_size, 
+		uint32 q_search_array_size, uint32 sort_key_bits)
 {
-	uint32 i, j;
-	uint32 quit = 0;
-	p_soa_array_t *p_array = t->p_array;
-	specialq_array_t *q_array = t->q_array;
-	uint32 num_blocks;
-	gpu_arg_t gpu_args[GPU_MAX_KERNEL_ARGS];
-	sort_data_t sort_data;
-	gpu_launch_t *launch;
-	uint32 num_q, curr_q;
-	uint32 root_bytes = (key_bits > 32) ? sizeof(uint64) : sizeof(uint32);
 	float elapsed_ms;
+	msieve_obj * obj = task->obj;
+	stage1_sieve_data_t *d = task->d;
+	device_data_t *dd = (device_data_t *)d->hw_data;
+	stage1_sieve_thread_data_t *t0 = d->threads + threadid;
+	device_thread_data_t *t = (device_thread_data_t *)t0->hw_thread_data;
+	p_soa_array_t *p_array = t->p_array;
+	uint32 target_blocks = 8 * dd->gpu_info->num_compute_units;
+	uint32 qroot_batch_start = 0;
 
 	CUDA_TRY(cuEventRecord(t->start_event, t->stream))
 
-	specialq_array_start(q_array, num_specialq, t->stream);
+	q_soa_copy(q_soa, t->stream);
 
-	CUDA_TRY(cuMemsetD8Async(t->gpu_root_array, 0,
-			num_specialq * t->num_entries * 
-			num_aprog_vals * root_bytes,
-			t->stream))
+	/* compute modular inverses of all the q */
 
-	for (i = num_q = curr_q = 0; i < num_specialq; i++) {
-		if (q_array->specialq[i].p != curr_q) {
-			num_q++;
-			curr_q = q_array->specialq[i].p;
-		}
+	if (p_array->soa16.num_p > 0) {
+		handle_batch_invert(&p_array->soa16, q_soa,
+				t->launch + ((q_soa->sizeof_q == 4) ?
+					GPU_BATCH_INVERT_P16_Q32 :
+					GPU_BATCH_INVERT_P16_Q64),
+				target_blocks, t->stream);
 	}
-	
-	for (i = j = 0; i < p_array->num_arrays; i++) {
-		p_soa_var_t *soa = p_array->soa[i];
-		uint32 num_p = soa->num_p;
-		uint32 blocks_x, blocks_y;
-		uint32 size_x, size_y;
-		uint32 total_blocks;
-
-		if (p_array->pp_is_64)
-			launch = t->launch + GPU_TRANS_PP64_R64;
-		else if (root_bytes == sizeof(uint64))
-			launch = t->launch + GPU_TRANS_PP32_R64;
-		else
-			launch = t->launch + GPU_TRANS_PP32_R32;
-
-		/* perform a block decomposition so that all the
-		   soa's generate blocks with about the same amount
-		   of arithmetic. There is a modular multiply for
-		   each root and a modular inverse for each (p,q) pair, 
-		   which we count as 3 multiplies */
-
-		total_blocks = (3 * num_p * num_q +
-			        num_p * soa->num_roots * num_specialq) /
-				50000;
-		total_blocks = MIN(total_blocks, 1000);
-		total_blocks = MAX(total_blocks, 1);
-
-		/* choose the number of threads per block to be
-		   - a multiple of the warp size between 128 and 256
-		   - that can generate the desired number of blocks
-		     so the whole dataset is covered, while maximizing
-		     the size of the blocks on the borders */
-
-		size_x = MIN(256, launch->threads_per_block);
-		while (1) {
-
-			blocks_x = (num_p + size_x - 1) / size_x;
-			blocks_y = (total_blocks + blocks_x - 1) / blocks_x;
-			size_y = (num_specialq + blocks_y - 1) / blocks_y;
-
-			if (size_x == 128 ||
-			    blocks_x * size_x - num_p <= size_x / 3)
-				break;
-
-			size_x -= d->gpu_info->warp_size;
-		}
-
-		gpu_args[0].ptr_arg = (void *)(size_t)soa->dev_p;
-		gpu_args[1].uint32_arg = num_p;
-		gpu_args[2].ptr_arg = (void *)(size_t)soa->dev_start_roots;
-		gpu_args[3].uint32_arg = soa->num_roots;
-		gpu_args[4].ptr_arg = (void *)(size_t)(
-				t->gpu_p_array + j * sizeof(uint32));
-		gpu_args[5].ptr_arg = (void *)(size_t)(
-				t->gpu_root_array + j * root_bytes);
-		gpu_args[6].ptr_arg = (void *)(size_t)q_array->dev_q;
-		gpu_args[7].uint32_arg = num_specialq;
-		gpu_args[8].uint32_arg = size_y;
-		gpu_args[9].uint32_arg = t->num_entries;
-		gpu_args[10].uint32_arg = shift;
-		gpu_args[11].uint32_arg = num_aprog_vals;
-		gpu_launch_set(launch, gpu_args);
-
-		CUDA_TRY(cuFuncSetBlockShape(launch->kernel_func, 
-				size_x, 1, 1))
-
-		CUDA_TRY(cuLaunchGridAsync(launch->kernel_func,
-				blocks_x, blocks_y, t->stream))
-
-		j += num_p * soa->num_roots;
+	if (p_array->soa32.num_p > 0) {
+		handle_batch_invert(&p_array->soa32, q_soa,
+				t->launch + ((q_soa->sizeof_q == 4) ?
+					GPU_BATCH_INVERT_P32_Q32 :
+					GPU_BATCH_INVERT_P32_Q64),
+				target_blocks, t->stream);
 	}
 
-	sort_data.keys_in = t->gpu_root_array;
-	sort_data.keys_in_scratch = t->gpu_root_array_scratch;
-	sort_data.data_in = t->gpu_p_array;
-	sort_data.data_in_scratch = t->gpu_p_array_scratch;
-	sort_data.num_elements = num_specialq * t->num_entries * num_aprog_vals;
-	sort_data.num_arrays = 1;
-	sort_data.key_bits = key_bits;
-	sort_data.stream = t->stream;
-	d->sort_engine_run(t->sort_engine, &sort_data);
+	/* transform the roots of each q in batches */
 
-	/* the sort engine may have swapped the input arrays */
-	t->gpu_p_array = sort_data.data_in;
-	t->gpu_p_array_scratch = sort_data.data_in_scratch;
-	t->gpu_root_array = sort_data.keys_in;
-	t->gpu_root_array_scratch = sort_data.keys_in_scratch;
+	while (qroot_batch_start < q_soa->num_roots) {
+		uint32 curr_batch_size = MIN(qroot_batch_size,
+				q_soa->num_roots - qroot_batch_start);
 
-	if (root_bytes == sizeof(uint64))
-		launch = t->launch + GPU_FINAL_64;
-	else
-		launch = t->launch + GPU_FINAL_32;
+		/* if the final batch will be too small,
+		   shrink the second-to-last batch */
 
-	gpu_args[0].ptr_arg = (void *)(size_t)(t->gpu_p_array);
-	gpu_args[1].ptr_arg = (void *)(size_t)(t->gpu_root_array);
-	gpu_args[2].uint32_arg = num_specialq * t->num_entries * num_aprog_vals;
-	gpu_args[3].ptr_arg = (void *)(size_t)q_array->dev_q;
-	gpu_args[4].ptr_arg = (void *)(size_t)(t->gpu_found_array);
-	gpu_args[5].uint32_arg = shift;
-	gpu_launch_set(launch, gpu_args);
+		if (qroot_batch_start + curr_batch_size < 
+				q_soa->num_roots &&
+		    q_soa->num_roots - qroot_batch_start <
+				qroot_batch_size * 3 / 2) {
+			curr_batch_size = qroot_batch_size * 3 / 4;
+		}
 
-	num_blocks = 1 + (num_specialq * t->num_entries * 
-			num_aprog_vals - 1) /
-			launch->threads_per_block;
-	num_blocks = MIN(num_blocks, 1000);
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
+#endif
+		/* zero out the sizes of the current batch of arrays */
 
-	CUDA_TRY(cuLaunchGridAsync(launch->kernel_func, 
-				num_blocks, 1, t->stream))
+		CUDA_TRY(cuMemsetD32Async(t->gpu_array_size, 0, 
+					curr_batch_size, t->stream))
+
+		/* transform current batch; if all the p are less than
+		   2^16 then the search arrays can be half the size */
+
+		if (p_array->soa16.num_p > 0) {
+			uint32 which_kernel = (q_soa->sizeof_q == 4) ?
+						GPU_TRANSFORM_P16_Q32_K32_D16 :
+						GPU_TRANSFORM_P16_Q64_K32_D16;
+			if (p_array->soa32.num_p > 0) {
+				which_kernel = (q_soa->sizeof_q == 4) ?
+						GPU_TRANSFORM_P16_Q32_K64_D32 :
+						GPU_TRANSFORM_P16_Q64_K64_D32;
+			}
+			handle_transform(&p_array->soa16, q_soa,
+					t->launch + which_kernel,
+					qroot_batch_start, 
+					curr_batch_size,
+					q_search_array_size,
+					p_array->sieve_size,
+					target_blocks, 
+					t);
+		}
+		if (p_array->soa32.num_p > 0) {
+			handle_transform(&p_array->soa32, q_soa,
+					t->launch + ((q_soa->sizeof_q == 4) ?
+						GPU_TRANSFORM_P32_Q32_K64_D32 :
+						GPU_TRANSFORM_P32_Q64_K64_D32),
+					qroot_batch_start, 
+					curr_batch_size,
+					q_search_array_size,
+					p_array->sieve_size,
+					target_blocks, 
+					t);
+		}
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
+		CUDA_TRY(cuEventSynchronize(t->debug_end_event))
+		CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
+				t->debug_start_event, t->debug_end_event))
+		printf("transform %.3f ms\n", elapsed_ms);
+#endif
+
+		handle_final(qroot_batch_start, curr_batch_size, 
+				q_search_array_size, sort_key_bits, 
+				target_blocks, dd, t);
+
+		qroot_batch_start += curr_batch_size;
+
+		if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
+			break;
+	}
+
+	check_found_array(task, threadid, q_soa);
 
 	CUDA_TRY(cuEventRecord(t->end_event, t->stream))
 	CUDA_TRY(cuEventSynchronize(t->end_event))
 	CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
 			t->start_event, t->end_event))
-	if (elapsed_ms < 60000 && elapsed_ms > 0) {
-		/* this function should execute in under a second. If
-		   it takes a very long time, assume that the system
-		   was in hibernation and don't let it count. */
-		t->gpu_elapsed += elapsed_ms / 1000;
-	}
-
-	if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
-		quit = 1;
-
-	return quit;
+	printf("full batch %.3f ms\n", elapsed_ms);
+	return (obj->flags & MSIEVE_FLAG_STOP_SIEVING);
 }
 
 /*------------------------------------------------------------------------*/
-static uint32
-sieve_specialq(msieve_obj *obj,
-		poly_coeff_t *c, device_data_t *d,
-		device_thread_data_t *t,
-		uint32 special_q_min, uint32 special_q_max,
-		uint32 p_min, uint32 p_max, 
-		uint32 max_aprog_vals, double deadline)
-{
-	uint32 i, j;
-	uint32 quit = 0;
-	uint32 all_q_done = 0;
-	uint32 degree = d->poly->degree;
-	p_soa_array_t *p_array = t->p_array;
-	void *p_fb = t->sieve_p_fb;
-	specialq_array_t *q_array = t->q_array;
-	void *q_fb = t->sieve_q_fb;
-	double cpu_start_time = get_cpu_time();
-	uint32 unused_bits;
-	uint32 pp_is_64 = (p_max >= 65536);
-	uint32 max_batch_specialq32;
-	uint32 max_batch_specialq64;
-	double elapsed = 0;
-
-	t->gpu_elapsed = 0;
-
-	/* build all the arithmetic progressions */
-
-	p_soa_array_reset(p_array);
-	sieve_fb_reset(p_fb, p_min, p_max, 1, p_array->max_p_roots);
-	while (sieve_fb_next(p_fb, c, store_p_soa,
-			p_array) != P_SEARCH_DONE) {
-		;
-	}
-
-	p_soa_array_start(p_array, pp_is_64, t->stream);
-	if (p_array->num_arrays == 0)
-		return 0;
-
-	for (i = j = 0; i < p_array->num_arrays; i++) {
-		p_soa_var_t *soa = p_array->soa[i];
-
-		j += soa->num_p * soa->num_roots;
-	}
-
-	t->num_entries = j;
-
-	unused_bits = 1;
-	while (!(p_max & (1 << (31 - unused_bits))))
-		unused_bits++;
-
-	max_batch_specialq32 = d->max_sort_entries32 / t->num_entries;
-	max_batch_specialq64 = d->max_sort_entries64 / t->num_entries;
-
-	/* account for 'trivial' special-q */
-
-	specialq_array_reset(q_array);
-
-	if (special_q_min == 1) {
-		uint64 trivroots[1] = { 0 };
-
-		store_specialq(1, 1, trivroots, q_array);
-	}
-
-	/* handle special-q in batches */
-
-	sieve_fb_reset(q_fb, special_q_min, 
-			special_q_max, degree, MAX_ROOTS);
-
-	while (!quit && !all_q_done) {
-
-		uint32 batch_size;
-		uint32 max_batch_size;
-		uint32 key_bits;
-		uint32 num_aprog_vals = 1;
-
-		max_batch_size = pp_is_64 ? 
-				max_batch_specialq64 :
-				max_batch_specialq32;
-		max_batch_size = MIN(max_batch_size, 
-				(uint32)1 << unused_bits);
-		if (max_batch_size == 0) {
-			printf("error: max_batch_size == 0\n");
-			exit(-1);
-		}
-
-		while (q_array->num_specialq < max_batch_size) {
-			if (sieve_fb_next(q_fb, c,
-				store_specialq, q_array) == P_SEARCH_DONE) {
-
-				all_q_done = 1;
-				break;
-			}
-		}
-		if (q_array->num_specialq == 0)
-			continue;
-
-		batch_size = MIN(max_batch_size, q_array->num_specialq);
-
-		if (batch_size < max_batch_size / 3) {
-
-			/* current batch of q is too small to utilize 
-			   the card efficiently. Have each (p,q) pair
-			   generate multiple offsets, centered about 0 */
-
-			num_aprog_vals = max_batch_size / batch_size;
-			num_aprog_vals = MIN(num_aprog_vals, max_aprog_vals);
-
-			/* if we were set up for 32-bit sort keys but
-			   now require 64-bit sort keys, make sure to 
-			   respect the 64-bit special-q limit */
-
-			key_bits = 1 + ceil(log((double)p_max * p_max *
-					((num_aprog_vals + 1) / 2)) / M_LN2);
-
-			if (key_bits > 32)
-				num_aprog_vals = MIN(max_batch_size,
-				        max_batch_specialq64) / batch_size;
-		}
-
-		key_bits = ceil(log((double)p_max * p_max *
-				((num_aprog_vals + 1) / 2)) / M_LN2);
-		if (num_aprog_vals > 1)
-			key_bits++;
-
-		quit = handle_special_q_batch(obj, d, t, batch_size, 
-				32 - unused_bits, key_bits, num_aprog_vals);
-
-		check_found_array(c, d, t);
-
-		specialq_array_nextbatch(q_array, batch_size);
-
-		elapsed = get_cpu_time() - cpu_start_time + t->gpu_elapsed;
-		if (elapsed > deadline)
-			quit = 1;
-	}
-
-	t->cumulative_elapsed += elapsed;
-	return quit;
-}
-
-/*------------------------------------------------------------------------*/
-static void
-sieve_lattice_gpu_core(msieve_obj *obj,
-		poly_coeff_t *c, device_data_t *d, 
-		device_thread_data_t *t, double deadline)
-{
-	uint32 degree = d->poly->degree;
-	uint32 num_pieces;
-	uint32 p_min, p_max;
-	uint32 special_q_min, special_q_max;
-	uint32 special_q_min2, special_q_max2;
-	uint32 special_q_fb_max;
-	double target = c->coeff_max / c->m0;
-	uint32 max_aprog_vals = ceil(2 * P_SCALE);
-
-	/* Kleinjung shows that the third-to-largest algebraic
-	   polynomial coefficient is of size approximately
-
-	             (correction to m0) * m0
-		    --------------------------
-		    (leading rational coeff)^2
-	
-	   We have a bound 'coeff_max' on what this number is 
-	   supposed to be, and we know m0 and an upper bound on 
-	   the size of the leading rational coefficient P. Let 
-	   P = p1*p2*q, where p1 and p2 are drawn from a fixed
-	   set of candidates, and q (the 'special-q') is arbitrary
-	   except that gcd(q,p1,p2)=1. Then the correction 'C' to 
-	   m0 is < max(p1,p2)^2 */
-	   
-	p_max = MIN(MAX_OTHER, sqrt(c->p_size_max));
-	p_max = MIN(p_max, sqrt(0.5 / target));
-
-	special_q_max = MIN(MAX_SPECIAL_Q, 
-			    c->p_size_max / p_max / p_max);
-	special_q_max = MAX(special_q_max, 1);
-
-	p_min = MAX(1, p_max / P_SCALE);
-	special_q_min = 1;
-
-	/* set up the special q factory; special-q may have 
-	   arbitrary factors, but many small factors are 
-	   preferred since that will allow for many more roots
-	   per special q, so we choose the factors to be as 
-	   small as possible */
-
-	special_q_fb_max = MIN(200000, special_q_max);
-	sieve_fb_init(t->sieve_q_fb, c,
-			2, special_q_fb_max,
-			1, degree,
-			1);
-
-	/* because special-q can have any factors, we require that
-	   the progressions we generate use p that have somewhat
-	   large factors. This minimizes the chance that a given
-	   special-q has factors in common with many progressions
-	   in the set */
-
-	sieve_fb_init(t->sieve_p_fb, c, 
-			100, 5000,
-			1, degree,
-		       	0);
-
-	/* large search problems can be randomized so that
-	   multiple runs over the same range of leading
-	   a_d will likely generate different results */
-
-	num_pieces = 1;
-	if (special_q_max - special_q_min > 500000)
-		num_pieces = MIN(50, (double)special_q_max * p_max
-				/ log(special_q_max) / log(p_max)
-				/ 3e10);
-
-	if (num_pieces > 51) { /* randomize the special_q range */
-		uint32 piece_length = (special_q_max - special_q_min)
-				/ num_pieces;
-		uint32 piece = get_rand(&obj->seed1, &obj->seed2)
-				% num_pieces;
-#if 1
-		printf("randomizing rational coefficient: "
-			"using piece #%u of %u\n",
-			piece + 1, num_pieces);
-#endif
-		special_q_min2 = special_q_min + piece * piece_length;
-		special_q_max2 = special_q_min2 + piece_length;
-	}
-	else {
-		special_q_min2 = special_q_min;
-		special_q_max2 = special_q_max;
-	}
-#if 1
-	gmp_printf("coeff %Zd specialq %u - %u other %u - %u\n",
-			c->high_coeff,
-			special_q_min2, special_q_max2,
-			p_min, p_max);
-#endif
-	sieve_specialq(obj, c, d, t,
-			special_q_min2, special_q_max2, p_min, p_max,
-			max_aprog_vals, deadline);
-}
-
-/*------------------------------------------------------------------------*/
-static void
-load_sort_engine(msieve_obj *obj, device_data_t *d)
-{
-	char libname[256];
-	#if defined(WIN32) || defined(_WIN64)
-	const char *suffix = ".dll";
-	#else
-	const char *suffix = ".so";
-	#endif
-
-	sprintf(libname, "cub/sort_engine%s", suffix);
-
-	/* override from input args */
-
-	if (obj->nfs_args != NULL) {
-		char *tmp = strstr(obj->nfs_args, "sortlib=");
-
-		if (tmp != NULL) {
-			uint32 i;
-			for (i = 0, tmp += 8; i < sizeof(libname) - 1; i++) {
-				if (*tmp == 0 || isspace(*tmp))
-					break;
-
-				libname[i] = *tmp++;
-			}
-			libname[i] = 0;
-		}
-	}
-
-#ifdef _MSC_VER && _MSC_VER >= 1900
-/*  convert the sort engine file path to an absolute path using
-    backslash directory separators  */
-	char libpath[256], *p, *q;
-	int len;
-
-	_getcwd(libpath, 256);
-	len = strlen(libpath);
-	p = libpath + len;
-	if(*(p - 1) != '\\')
-	{
-		*p++ = '\\';
-		len++;
-	}
-	q = libname - 1;
-	while(*++q && len < 256)
-	{
-		*p++ = (*q != '/' ? *q : '\\');
-		len++;
-	}
-	if(len < 256) {
-		*p++ = 0;
-	}
-	else {
-		printf("error: buffer overflow in %s at line %d\n", __FILE__, __LINE__);
-		exit(-1);
-	}
-
-	if(_access_s(libpath, 0)) {
-		printf("error: GPU sort engine not found at \"%s\"\n", libpath);
-		exit(-1);
-	}
-
-	d->sort_engine_handle = load_dynamic_lib(libpath);
-	if(d->sort_engine_handle == NULL) {
-		printf("error: cannot load GPU sort engine from \"%s\" (check dependencies)\n", libpath);
-		exit(-1);
-}
-#else
-	d->sort_engine_handle = load_dynamic_lib(libname);
-	if(d->sort_engine_handle == NULL) {
-		printf("error: failed to load GPU sorting engine from \"%s\"\n", libname);
-		exit(-1);
-	}
-#endif
-	/* the sort engine uses the same CUDA context */
-
-	d->sort_engine_init = get_lib_symbol(
-					d->sort_engine_handle,
-					"sort_engine_init");
-	d->sort_engine_free = get_lib_symbol(
-					d->sort_engine_handle,
-					"sort_engine_free");
-	d->sort_engine_run = get_lib_symbol(
-					d->sort_engine_handle,
-					"sort_engine_run");
-	if (d->sort_engine_init == NULL ||
-	    d->sort_engine_free == NULL ||
-	    d->sort_engine_run == NULL) {
-		printf("error: cannot find GPU sorting function\n");
-		exit(-1);
-	}
-}
-
-
-/*------------------------------------------------------------------------*/
-static void
+void
 gpu_thread_data_init(void *data, int threadid)
 {
-	uint32 i, j;
-	device_data_t *d = (device_data_t *)data;
-	device_thread_data_t *t = d->threads + threadid;
+	uint32 i;
+	uint32 num_kernels = NUM_GPU_FUNCTIONS;
+	stage1_sieve_data_t *sd = (stage1_sieve_data_t *)data;
+	device_data_t *d = (device_data_t *)(sd->hw_data);
+	device_thread_data_t *t = (device_thread_data_t *)xcalloc(1,
+					sizeof(device_thread_data_t));
 
 	/* every thread needs its own context; making all
 	   threads share the same context causes problems
@@ -1098,21 +1396,15 @@ gpu_thread_data_init(void *data, int threadid)
 	   changes the GPU cache size on the fly */
 
 	CUDA_TRY(cuCtxCreate(&t->gpu_context, 
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000 /* API change */
+			NULL,
+#endif
 			CU_CTX_BLOCKING_SYNC,
 			d->gpu_info->device_handle))
 
 	/* load GPU kernels */
 
-	if (d->gpu_info->compute_version_major == 2) {
-		CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm20.ptx"))
-	}
-	else if (d->gpu_info->compute_version_major == 3) {
-		if (d->gpu_info->compute_version_minor < 5)
-			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm30.ptx"))
-		else
-			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm35.ptx"))
-	}
-	else if (d->gpu_info->compute_version_major == 5) {
+	if (d->gpu_info->compute_version_major == 5) {
 		if (d->gpu_info->compute_version_minor < 2)
 			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm50.ptx"))
 		else
@@ -1136,32 +1428,28 @@ gpu_thread_data_init(void *data, int threadid)
 		else if (d->gpu_info->compute_version_minor < 9)
 			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm86.ptx"))
 		else
-     		CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm89.ptx"))
+			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm89.ptx"))
 	}
-	else
-	{
-	    printf("sorry, Nvidia doesn't want to support your card\n");
+	else {
+		printf("sorry, Nvidia doesn't want to support your card\n");
+		logprintf(sd->obj, "sorry, Nvidia doesn't want to support your card\n");
 		exit(-1);
 	}
 
 	t->launch = (gpu_launch_t *)xmalloc(NUM_GPU_FUNCTIONS *
 				sizeof(gpu_launch_t));
 
-	for (i = 0; i < NUM_GPU_FUNCTIONS; i++) {
-		gpu_launch_t *launch = t->launch + i;
+	if (d->gpu_info->compute_version_major < 7)
+		num_kernels--; 
 
+	for (i = 0; i < num_kernels; i++) {
 		gpu_launch_init(t->gpu_module, gpu_kernel_names[i],
-				gpu_kernel_args + (i / 3), launch);
-
-		if (i == GPU_FINAL_32 || i == GPU_FINAL_64) {
-			/* performance of the cleanup functions is not 
-			   that sensitive to the block shape; set it 
-			   once up front */
-
-			launch->threads_per_block = 
-					MIN(256, launch->threads_per_block);
-			CUDA_TRY(cuFuncSetBlockShape(launch->kernel_func,
-					launch->threads_per_block, 1, 1))
+				t->launch + i);
+		if (threadid == 0) {
+			logprintf(sd->obj, "kernel %s: %u regs, %u smem\n",
+					gpu_kernel_names[i],
+					t->launch[i].num_regs,
+					t->launch[i].static_shared_mem);
 		}
 	}
 
@@ -1180,48 +1468,37 @@ gpu_thread_data_init(void *data, int threadid)
 
 	/* set up root generation arrays */
 
-	t->sieve_p_fb = sieve_fb_alloc();
-	t->sieve_q_fb = sieve_fb_alloc();
-
-	t->p_array = p_soa_array_init(d->poly->degree);
+	t->p_array = p_soa_array_init();
 	t->q_array = specialq_array_init();
-
-	i = sizeof(uint32) * MAX(d->max_sort_entries32, d->max_sort_entries64);
-	j = MAX(d->max_sort_entries32 * sizeof(uint32),
-	        d->max_sort_entries64 * sizeof(uint64));
-
-	CUDA_TRY(cuMemAlloc(&t->gpu_p_array, i))
-	CUDA_TRY(cuMemAlloc(&t->gpu_p_array_scratch, i))
-	CUDA_TRY(cuMemAlloc(&t->gpu_root_array, j))
-	CUDA_TRY(cuMemAlloc(&t->gpu_root_array_scratch, j))
-
-	t->sort_engine = d->sort_engine_init();
 
 	CUDA_TRY(cuEventCreate(&t->start_event, CU_EVENT_BLOCKING_SYNC))
 	CUDA_TRY(cuEventCreate(&t->end_event, CU_EVENT_BLOCKING_SYNC))
+#ifdef GPU_DEBUG
+	CUDA_TRY(cuEventCreate(&t->debug_start_event, CU_EVENT_BLOCKING_SYNC))
+	CUDA_TRY(cuEventCreate(&t->debug_end_event, CU_EVENT_BLOCKING_SYNC))
+#endif
+
+	sd->threads[threadid].hw_thread_data = t;
 }
 
-
 /*------------------------------------------------------------------------*/
-static void
+void
 gpu_thread_data_free(void *data, int threadid)
 {
-	device_data_t *d = (device_data_t *)data;
-	device_thread_data_t *t = d->threads + threadid;
+	stage1_sieve_data_t *sd = (stage1_sieve_data_t *)data;
+	device_data_t *d = (device_data_t *)(sd->hw_data);
+	device_thread_data_t *t = sd->threads[threadid].hw_thread_data;
 
 	CUDA_TRY(cuEventDestroy(t->start_event))
 	CUDA_TRY(cuEventDestroy(t->end_event))
+#ifdef GPU_DEBUG
+	CUDA_TRY(cuEventDestroy(t->debug_start_event))
+	CUDA_TRY(cuEventDestroy(t->debug_end_event))
+#endif
 
-	d->sort_engine_free(t->sort_engine);
-
-	CUDA_TRY(cuMemFree(t->gpu_p_array))
-	CUDA_TRY(cuMemFree(t->gpu_p_array_scratch))
-	CUDA_TRY(cuMemFree(t->gpu_root_array))
-	CUDA_TRY(cuMemFree(t->gpu_root_array_scratch))
-
-	sieve_fb_free(t->sieve_p_fb);
-	sieve_fb_free(t->sieve_q_fb);
-
+	CUDA_TRY(cuMemFree(t->gpu_array_size))
+	CUDA_TRY(cuMemFree(t->gpu_all_indata))
+	CUDA_TRY(cuMemFree(t->gpu_collision_scratch))
 	CUDA_TRY(cuStreamDestroy(t->stream))
 
 	free(t->found_array);
@@ -1233,19 +1510,17 @@ gpu_thread_data_free(void *data, int threadid)
 	specialq_array_free(t->q_array);
 
 	CUDA_TRY(cuCtxDestroy(t->gpu_context)) 
+	free(t);
 }
 
 /*------------------------------------------------------------------------*/
 void *
-gpu_data_init(msieve_obj *obj, poly_search_t *poly)
+gpu_sieve_data_init(msieve_obj *obj, uint32 num_threads)
 {
 	device_data_t *d;
 	gpu_config_t gpu_config;
 	gpu_info_t *gpu_info;
 	size_t gpu_mem;
-
-	uint32 num_threads;
-	thread_control_t thread_control;
 
 	gpu_init(&gpu_config);
 	if (gpu_config.num_gpu == 0) {
@@ -1260,7 +1535,6 @@ gpu_data_init(msieve_obj *obj, poly_search_t *poly)
 
 	d = (device_data_t *)xcalloc(1, sizeof(device_data_t));
 
-	d->obj = obj;
 	d->gpu_info = gpu_info = (gpu_info_t *)xmalloc(sizeof(gpu_info_t));
 	memcpy(gpu_info, gpu_config.info + obj->which_gpu,
 			sizeof(gpu_info_t)); 
@@ -1269,27 +1543,6 @@ gpu_data_init(msieve_obj *obj, poly_search_t *poly)
 	logprintf(obj, "selected card has CUDA arch %d.%d\n",
 			gpu_info->compute_version_major,
 			gpu_info->compute_version_minor);
-
-	load_sort_engine(obj, d);
-
-	/* a single transformed array will not have enough
-	   elements for the GPU to sort efficiently; instead,
-	   we batch multiple arrays together and sort the
-	   entire batch. Array elements get their array number
-	   added into unused bits above each p, so the number
-	   of such unused bits is one limit on the batch size.
-	   Another limit is the amount of RAM on the card;
-	   we try to use less than 30% of it. Finally, we top
-	   out at a few ten millions of elements, which is far 
-	   into asymptotically optimal throughput territory 
-	   for all current GPUs
-	
-	   The sizing below assumes we can batch as many special-Q
-	   as we want. However, for small degree-5 problems the 
-	   number of special-Q available is too small to efficiently 
-	   use the card. In that case, we will compensate later by 
-	   making each arithmetic progression contribute multiple 
-	   offsets */
 
 	gpu_mem = 0.3 * d->gpu_info->global_mem_size;
 	if (obj->nfs_args != NULL) {
@@ -1306,140 +1559,212 @@ gpu_data_init(msieve_obj *obj, poly_search_t *poly)
 		}
 	}
 
-	d->max_sort_entries32 = MIN(50000000, gpu_mem /
-				 (2 * (sizeof(uint32) + 
-				       sizeof(uint32))));
+	/* Each GPU thread gets an equal share of the total memory
+	   used on the card */
 
-	d->max_sort_entries64 = MIN(35000000, gpu_mem /
-				 (2 * (sizeof(uint32) + 
-				       sizeof(uint64))));
-
-	/* account for multiple threads; we allocate a thread pool
-	   with a number of threads requested, where each thread
-	   deals with a single leading coefficient. We also allocate
-	   another thread pool with a single thread, that runs stage
-	   2. Eventually the latter can be made more concurrent.  
-	 
-	   Each GPU thread gets an equal share of the total memory
-	   used on the card. The GPU thread pool should only accumulate
-	   a few leading coefficients at a time, but the stage 2 thread
-	   pool should have a deeper queue of work */
-
-	d->poly = poly;
-	num_threads = MAX(1, obj->num_threads);
-	d->num_threads = num_threads = MIN(4, num_threads);
-	d->max_sort_entries32 /= num_threads;
-	d->max_sort_entries64 /= num_threads;
-	d->threads = (device_thread_data_t *)xcalloc(num_threads,
-					sizeof(device_thread_data_t));
-
-	thread_control.init = gpu_thread_data_init;
-	thread_control.shutdown = gpu_thread_data_free;
-	thread_control.data = d;
-	d->gpu_threadpool = threadpool_init(num_threads,
-					MAX(10, num_threads),
-					&thread_control);
-
-	thread_control.init = NULL;
-	thread_control.shutdown = NULL;
-	thread_control.data = NULL;
-	d->stage2_threadpool = threadpool_init(1, 1000, &thread_control);
-
+	d->max_collision_workspace = gpu_mem / num_threads;
 	return d;
 }
 
 /*------------------------------------------------------------------------*/
-void gpu_data_free(void *gpu_data)
+void gpu_sieve_data_free(void *gpu_data)
 {
 	device_data_t *d = (device_data_t *)gpu_data;
-
-	if (!(d->obj->flags & MSIEVE_FLAG_STOP_SIEVING)) {
-		/* we're allowed to try to shut down gracefully */
-
-		threadpool_drain(d->gpu_threadpool, 1);
-	}
-
-	/* shut down the GPU threadpool first, since
-	   we don't want it feeding the stage 2 threadpool
-	   after it's been freed */
-
-	threadpool_free(d->gpu_threadpool);
-	threadpool_free(d->stage2_threadpool);
-
-	free(d->threads);
-
-	unload_dynamic_lib(d->sort_engine_handle);
 
 	free(d->gpu_info);
 	free(d);
 }
 
 /*------------------------------------------------------------------------*/
-/* infrastructure for submitting new leading
-   coeffs to the GPU thread pool */
-
-typedef struct {
-	msieve_obj *obj;
-	poly_coeff_t *c;
-	device_data_t *d;
-	uint32 deadline;
-} task_data_t;
-
-static void
-task_data_free(void *data, int threadid)
+void
+stage1_specialq_gpu(task_data_t *task, uint32 threadid,
+		uint64 special_q_min, uint64 special_q_max, 
+		uint32 p_min, uint32 p_max)
 {
-	task_data_t *task_data = (task_data_t *)data;
+	uint32 quit = 0;
+	uint32 all_q_done = 0;
+	uint32 num_p, num_p_roots;
+	uint32 q_batch_size;
+	uint32 q_search_array_size;
+	uint32 sort_key_bits;
+	size_t collision_bytes;
+	uint64 sieve_size;
 
-	poly_coeff_free(task_data->c);
-	free(task_data);
+	stage1_sieve_data_t *d = task->d;
+	device_data_t *dd = (device_data_t *)d->hw_data;
+	poly_coeff_t *c = task->c;
+	stage1_sieve_thread_data_t *t0 = d->threads + threadid;
+	device_thread_data_t *t = (device_thread_data_t *)t0->hw_thread_data;
+	uint32 degree = d->poly->degree;
+
+	void *p_fb = t0->sieve_p_fb;
+	void *q_fb = t0->sieve_q_fb;
+	p_soa_array_t *p_array = t->p_array;
+	specialq_array_t *sq = t->q_array;
+	double cpu_start_time = get_cpu_time();
+	double elapsed = 0;
+
+	t->gpu_elapsed = 0;
+
+	/* we will be looking for collisions by sorting.
+	   Each of the p values needs at least one entry 
+	   in the list to search, so the 'sieve size' implicit 
+	   in the dataset is the square of the largest p, 
+	   and the sieve starts at -sieve_size / 2 */
+
+	sieve_size = (uint64)p_max * p_max & (uint64)(~1);
+
+	/* build all the arithmetic progressions */
+
+	p_soa_array_reset(p_array, sieve_size);
+	sieve_fb_reset(p_fb, p_min, p_max, 1, MAX_ROOTS);
+	while (sieve_fb_next(p_fb, c, store_p_soa,
+			p_array) != P_SEARCH_DONE) {
+		;
+	}
+
+	num_p = p_array->soa16.num_p + p_array->soa32.num_p;
+	num_p_roots = p_array->soa16.num_roots + 
+			p_array->soa32.num_roots;
+	if (num_p_roots == 0)
+		return;
+
+	/* copy to GPU once */
+
+	p_soa_array_start(p_array, t->stream);
+#if 1
+	printf("pprogs: %u+%u=%u entries, %u+%u=%u roots\n", 
+		p_array->soa16.num_p, p_array->soa32.num_p, 
+		num_p,
+		p_array->soa16.num_roots, p_array->soa32.num_roots, 
+		num_p_roots);
+#endif
+	/* we need to be sorting many sieve arrays in order
+	   to get maximum throughput
+
+	   First find the maximum number of bits in sort keys */
+
+	sort_key_bits = 64;
+	while (!(sieve_size & ((uint64)1 << (sort_key_bits - 1))))
+		sort_key_bits--;
+
+	/* another limit on the number of special-q is the
+	   size of the array we want to sort. When p_min
+	   is about half of p_max, each root in the p batch
+	   will yield anywhere between 1 to 4 offsets less
+	   than sieve_size for each special-q. Experience shows 
+	   that on average each special-q generates about 
+	   2.5 - 3 times num_p_roots entries to sort. Earlier 
+	   versions of this code assumed just one offset per root, 
+	   which allows simple GPU code but requires several
+	   times as many special-q values for a given number 
+	   of collisions. Especially as inputs get larger the 
+	   collision rate drops very rapidly, and increasing the
+	   number of offsets by 2.5x inceases the probability of
+	   a collision 6.25x due to the birthday paradox. So 
+	   throughput will probably be higher if we do the 
+	   work to find all the offsets we are entitled to */
+
+	q_search_array_size = 3.0 * num_p_roots;
+
+	/* we have enough information to decide on the size
+	   of a single batch. The initial problem setup needs
+	   either a 32-bit key/16-bit p or 64-bit key / 32-bit p;
+	   the collision search works on a 32-bit prefix of each
+	   key and needs an amount of scratch space that depends
+	   on whether we process key arrays directly or use a 
+	   bucket sort. Assume the scratch space is 1/4 of the
+	   working set allocated for the current thread */
+
+	collision_bytes = (sort_key_bits <= 32) ? 
+			(sizeof(uint32) + sizeof(uint16) +
+			 sizeof(uint32) + sizeof(uint16)) :
+			(sizeof(uint64) + sizeof(uint32) +
+			 sizeof(uint32) + sizeof(uint16));
+
+	q_batch_size = (3 * dd->max_collision_workspace / 4) / 
+			(collision_bytes * q_search_array_size);
+	
+	/* set up the collision arrays */
+
+	if (t->indata_alloc < q_batch_size * 
+			q_search_array_size * collision_bytes) {
+		t->indata_alloc = q_batch_size * 
+				q_search_array_size * collision_bytes *
+				11 / 10;
+		CUDA_TRY(cuMemFree(t->gpu_all_indata))
+		CUDA_TRY(cuMemAlloc(&t->gpu_all_indata, 
+				t->indata_alloc))
+	}
+	t->gpu_key = t->gpu_all_indata;
+	t->gpu_key_prefix = t->gpu_key + q_batch_size * 
+			q_search_array_size * ((sort_key_bits <= 32) ? 
+			sizeof(uint32) : sizeof(uint64));
+	t->gpu_data = t->gpu_key_prefix + q_batch_size * 
+			q_search_array_size * sizeof(uint32);
+	t->gpu_pass1_scratch = t->gpu_data + q_batch_size * 
+			q_search_array_size * ((sort_key_bits <= 32) ? 
+			sizeof(uint16) : sizeof(uint32));
+
+	if (t->num_gpu_arrays_alloc < q_batch_size) {
+		t->num_gpu_arrays_alloc = 3 * q_batch_size / 2;
+		CUDA_TRY(cuMemFree(t->gpu_array_size))
+		CUDA_TRY(cuMemAlloc(&t->gpu_array_size, 
+				t->num_gpu_arrays_alloc * sizeof(uint32)))
+	}
+
+#if 1
+	printf("max q batch %u q array size %u\n", 
+			q_batch_size, q_search_array_size);
+#endif
+	/* initialize special-q factory */
+
+	sieve_fb_reset(q_fb, special_q_min, 
+			special_q_max, degree, MAX_ROOTS);
+
+	while (!quit && !all_q_done) {
+
+		specialq_array_reset(sq);
+
+		while (sq->soa32.num_q + 
+				sq->soa64.num_q < SPECIALQ_BATCH_SIZE ||
+			sq->soa32.num_roots +
+				sq->soa64.num_roots < q_batch_size) {
+			if (sieve_fb_next(q_fb, c,
+				store_specialq, sq) == P_SEARCH_DONE) {
+
+				all_q_done = 1;
+				break;
+			}
+		}
+		if (sq->soa32.num_roots + sq->soa64.num_roots == 0)
+			break;
+#if 1
+		printf("q batch %u+%u=%u, q roots %u+%u=%u x %u-bit\n",
+			sq->soa32.num_q, sq->soa64.num_q,
+			sq->soa32.num_q + sq->soa64.num_q,
+			sq->soa32.num_roots, sq->soa64.num_roots,
+			sq->soa32.num_roots + sq->soa64.num_roots,
+			sort_key_bits);
+#endif
+		if (sq->soa32.num_q > 0) {
+			quit |= handle_special_q_batch(task, threadid, 
+						&sq->soa32, q_batch_size, 
+						q_search_array_size, 
+						sort_key_bits);
+		}
+		if (!quit && sq->soa64.num_q > 0) {
+			quit |= handle_special_q_batch(task, threadid, 
+						&sq->soa64, q_batch_size, 
+						q_search_array_size, 
+						sort_key_bits);
+		}
+
+		elapsed = get_cpu_time() - cpu_start_time + t->gpu_elapsed;
+		if (elapsed > task->coeff_deadline)
+			quit = 1;
+	}
+
+	t0->cumulative_elapsed += elapsed;
 }
-
-static void
-task_data_run(void *data, int threadid)
-{
-	task_data_t *task_data = (task_data_t *)data;
-
-	sieve_lattice_gpu_core(task_data->obj, task_data->c, task_data->d,
-				task_data->d->threads + threadid,
-				task_data->deadline);
-}
-
-/* external entry point */
-double sieve_lattice_gpu(msieve_obj *obj, poly_search_t *poly,
-			poly_coeff_t *c, void *gpu_data,
-			double deadline)
-{
-	/* submit a leading coefficient asynchronously to the
-	   GPU thread pool; we copy the coefficient so the input
-	   one can be overwritten by calling code */
-
-	uint32 i;
-	task_control_t task_control;
-	task_data_t *task_data = (task_data_t *)xmalloc(sizeof(task_data_t));
-	device_data_t *d = (device_data_t *)gpu_data;
-	poly_coeff_t *c2 = poly_coeff_init();
-	double cumulative_elapsed = 0;
-
-	poly_coeff_copy(c2, c);
-
-	task_data->obj = obj;
-	task_data->c = c2;
-	task_data->d = d;
-	task_data->deadline = deadline;
-
-	task_control.init = NULL;
-	task_control.run = task_data_run;
-	task_control.shutdown = task_data_free;
-	task_control.data = task_data;
-
-	threadpool_add_task(d->gpu_threadpool, &task_control, 1);
-
-	/* return total time spent by all stage 1 threads */
-
-	for (i = 0; i < d->num_threads; i++)
-		cumulative_elapsed += d->threads[i].cumulative_elapsed;
-
-	return cumulative_elapsed;
-}
-
 

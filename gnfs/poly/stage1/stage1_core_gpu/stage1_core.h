@@ -12,38 +12,27 @@ benefit from your work.
 $Id$
 --------------------------------------------------------------------*/
 
-#ifndef _STAGE1_CORE_GPU_3PROG_H_
-#define _STAGE1_CORE_GPU_3PROG_H_
-
-#ifdef __CUDACC__
-#include "cuda_intrinsics.h"
-#endif
+#ifndef _STAGE1_CORE_H_
+#define _STAGE1_CORE_H_
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define FOUND_ARRAY_SIZE 1000
+#define TRANSFORM_NUM_THREADS 256
+#define OVERFLOW_LIST_SIZE 500
 
 typedef struct {
+	uint64 offset;
 	uint32 p1;
 	uint32 p2;
-	uint32 q;
+	uint32 which_qroot;
 	uint32 pad;
-	uint64 qroot;
-	int64 offset;
 } found_t;
-
-typedef struct {
-	uint32 p;
-	uint32 pad;
-	uint64 pp;
-	uint64 root;
-} specialq_t;
 
 #ifdef __cplusplus
 }
-
 #endif
 
-#endif /* !_STAGE1_CORE_GPU_3PROG_H_ */
+#endif /* !_STAGE1_CORE_H_ */

@@ -1,4 +1,10 @@
 Version 1.54:
+	- Performed a massive refactoring of stage 1 of NFS polynomial 
+		selection, for both CPU and GPU. This folds in the specialq64
+		branch written by Jayson King, adds a super-fast collision
+		search by R. Gerbicz, unifies the initial stages for CPU and
+		GPU, allows multithreaded CPU runs and completely overhauls
+		the setup arithmetic
 	- Merged the CPU lanczos code from the msieve-lacuda branch, which 
 		includes long vector support; compiling with long vectors on
 		a modern machine with a modern gcc has yielded a 10-15%

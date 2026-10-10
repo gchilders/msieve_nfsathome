@@ -24,6 +24,10 @@ WARN_FLAGS = -Wall -W
 OPT_FLAGS = -O3 -fomit-frame-pointer -march=native \
 	    -D_FILE_OFFSET_BITS=64 -DNDEBUG -D_LARGEFILE64_SOURCE -DVBITS=$(VBITS)
 
+# OPT_FLAGS = -g -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -DVBITS=$(VBITS)
+# OPT_FLAGS = -O3 -march=native -g -pg \
+# 	    -D_FILE_OFFSET_BITS=64 -DNDEBUG -D_LARGEFILE64_SOURCE -DVBITS=$(VBITS)
+
 # use := instead of = so we only run the following once
 SVN_VERSION := $(shell svnversion .)
 ifeq ($(SVN_VERSION),)
@@ -36,18 +40,12 @@ CFLAGS = $(OPT_FLAGS) $(MACHINE_FLAGS) $(WARN_FLAGS) \
 
 # tweak the compile flags
 
-ifeq ($(ECM),1)
-	CFLAGS += -DHAVE_GMP_ECM
-	LIBS += -lecm
-endif
-ifeq ($(WIN),1)
+ifneq ($(CUDA),) # ---------------------------------------------------------------
 
-else
-	LIBS += -ldl
-endif
-ifeq ($(CUDA),1)
+NVCC_FLAGS = -Wno-deprecated-gpu-targets -O3 -lineinfo -ptx \
+	     -DCUB_IGNORE_DEPRECATED_CPP_DIALECT
 
-ifeq ($(WIN),1)
+ifeq ($(WIN),1)  # ---------- CUDA on windows or Msys2 ---------
 	CUDA_ROOT = $(shell echo $$CUDA_PATH)
 	NVCC = "$(CUDA_ROOT)/bin/nvcc"
 
@@ -57,13 +55,43 @@ else
 	CUDA_LIBS = "$(CUDA_ROOT)/lib/win32/cuda.lib"
 endif
 
-else
+else        # ----------- CUDA on linux ------------------------
 	NVCC = "$(shell which nvcc)"
 	CUDA_ROOT = $(shell dirname $(NVCC))/../
-	CUDA_LIBS = -lcuda
-endif
-	CFLAGS += -I"$(CUDA_ROOT)/include" -Icub -Imgpu -DHAVE_CUDA
+	CUDA_LIBS = $(CUDA_ROOT)/lib64/stubs/libcuda.so
+endif       # --------------------------------------------------
+
+	CFLAGS += -I"$(CUDA_ROOT)/include" -Icub -DHAVE_CUDA
 	LIBS += $(CUDA_LIBS)
+
+ifeq ($(CUDA),12)
+	GPU_OBJS = \
+		stage1_core_sm60.ptx \
+		stage1_core_sm61.ptx \
+		stage1_core_sm70.ptx \
+		stage1_core_sm75.ptx \
+		cub/built
+	GPU_SM = 600,610,700,750,800,860,890
+endif
+ifeq ($(CUDA),13)
+	GPU_OBJS = \
+		stage1_core_sm80.ptx \
+		stage1_core_sm86.ptx \
+		stage1_core_sm89.ptx \
+		cub/built
+	GPU_SM = 800,860,890
+endif
+
+endif # ---------------------------------------------------------------------------
+
+ifeq ($(ECM),1)
+	CFLAGS += -DHAVE_GMP_ECM
+	LIBS += -lecm
+endif
+ifeq ($(WIN),1)
+
+else
+	LIBS += -ldl
 endif
 ifeq ($(MPI),1)
 	CC = mpicc
@@ -129,10 +157,10 @@ COMMON_SRCS = \
 	common/lanczos/lanczos_matmul.c \
 	common/lanczos/lanczos_pre.c \
 	common/lanczos/matmul_util.c \
-    common/lanczos/cpu/lanczos_matmul0.c \
-    common/lanczos/cpu/lanczos_matmul1.c \
-    common/lanczos/cpu/lanczos_matmul2.c \
-    common/lanczos/cpu/lanczos_vv.c \
+	common/lanczos/cpu/lanczos_matmul0.c \
+	common/lanczos/cpu/lanczos_matmul1.c \
+	common/lanczos/cpu/lanczos_matmul2.c \
+	common/lanczos/cpu/lanczos_vv.c \
 	common/smallfact/gmp_ecm.c \
 	common/smallfact/smallfact.c \
 	common/smallfact/squfof.c \
@@ -145,7 +173,6 @@ COMMON_SRCS = \
 	common/hashtable.c \
 	common/integrate.c \
 	common/minimize.c \
-	common/minimize_global.c \
 	common/mp.c \
 	common/polyroot.c \
 	common/prime_delta.c \
@@ -159,7 +186,7 @@ COMMON_GPU_SRCS =
 
 COMMON_NOGPU_SRCS =
 
-ifeq ($(CUDA),1)
+ifneq ($(CUDA),)
 	COMMON_SRCS += $(COMMON_GPU_SRCS)
 	COMMON_HDR += $(COMMON_GPU_HDR)
 else
@@ -194,15 +221,6 @@ QS_OBJS = \
 	mpqs/sieve_core_generic_32k.qo \
 	mpqs/sieve_core_generic_64k.qo
 
-#---------------------------------- GPU file lists -------------------------
-
-GPU_OBJS += \
-	stage1_core_sm20.ptx \
-	stage1_core_sm30.ptx \
-	stage1_core_sm35.ptx \
-	stage1_core_sm50.ptx \
-	cub/built
-
 #---------------------------------- NFS file lists -------------------------
 
 NFS_HDR = \
@@ -218,7 +236,9 @@ NFS_HDR = \
 NFS_GPU_HDR = \
 	gnfs/poly/stage1/stage1_core_gpu/stage1_core.cu \
 	gnfs/poly/stage1/stage1_core_gpu/cuda_intrinsics.h \
-	gnfs/poly/stage1/stage1_core_gpu/stage1_core.h
+	gnfs/poly/stage1/stage1_core_gpu/problem_setup.h \
+	gnfs/poly/stage1/stage1_core_gpu/stage1_core.h \
+	gnfs/poly/stage1/stage1_core_gpu/transpose.h
 
 NFS_NOGPU_HDR = \
 	gnfs/poly/stage1/cpu_intrinsics.h
@@ -268,7 +288,7 @@ NFS_NOGPU_SRCS = \
 
 NFS_NOGPU_OBJS = $(NFS_NOGPU_SRCS:.c=.no)
 
-ifeq ($(CUDA),1)
+ifneq ($(CUDA),)
 	NFS_HDR += $(NFS_GPU_HDR)
 	NFS_SRCS += $(NFS_GPU_SRCS)
 	NFS_OBJS += $(NFS_GPU_OBJS)
@@ -287,7 +307,7 @@ help:
 	@echo "add 'WIN=1 if building on windows"
 	@echo "add 'WIN64=1 if building on 64-bit windows"
 	@echo "add 'ECM=1' if GMP-ECM is available (enables ECM)"
-	@echo "add 'CUDA=1' for Nvidia graphics card support"
+	@echo "add 'CUDA=X' for GPU support (X = CUDA version, 12 or 13)"
 	@echo "add 'MPI=1' for parallel processing using MPI"
 	@echo "add 'BOINC=1' to add BOINC wrapper"
 	@echo "add 'NO_ZLIB=1' if you don't have zlib"
@@ -301,7 +321,7 @@ all: $(COMMON_OBJS) $(QS_OBJS) $(NFS_OBJS) $(GPU_OBJS)
 			libmsieve.a $(LIBS)
 
 clean:
-#	cd cub && make clean WIN=$(WIN) WIN64=$(WIN64) && cd ..
+	cd cub && make clean WIN=$(WIN) WIN64=$(WIN64) && cd ..
 	rm -f msieve msieve.exe libmsieve.a $(COMMON_OBJS) $(QS_OBJS) \
 		$(NFS_OBJS) $(NFS_GPU_OBJS) $(NFS_NOGPU_OBJS) *.ptx
 
@@ -334,17 +354,26 @@ mpqs/sieve_core_generic_64k.qo: mpqs/sieve_core.c $(COMMON_HDR) $(QS_HDR)
 
 # GPU build rules
 
-stage1_core_sm20.ptx: $(NFS_GPU_HDR)
-	$(NVCC) -arch sm_20 -ptx -o $@ $<
+stage1_core_sm60.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_60 -Wno-deprecated-gpu-targets -O3 -lineinfo -ptx -restrict -o $@ $<
 
-stage1_core_sm30.ptx: $(NFS_GPU_HDR)
-	$(NVCC) -arch sm_30 -ptx -o $@ $<
+stage1_core_sm61.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_61 -o $@ $<
 
-stage1_core_sm35.ptx: $(NFS_GPU_HDR)
-	$(NVCC) -arch sm_35 -ptx -o $@ $<
+stage1_core_sm70.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_70 -o $@ $<
 
-stage1_core_sm50.ptx: $(NFS_GPU_HDR)
-	$(NVCC) -arch sm_50 -ptx -o $@ $<
+stage1_core_sm75.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_75 -o $@ $<
+
+stage1_core_sm80.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_80 -o $@ $<
+
+stage1_core_sm86.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_86 -o $@ $<
+
+stage1_core_sm89.ptx: $(NFS_GPU_HDR)
+	$(NVCC) $(NVCC_FLAGS) -arch sm_89 -o $@ $<
 
 cub/built:
-	cd cub && make WIN=$(WIN) WIN64=$(WIN64) sm=200,300,350,520 && cd ..
+	cd cub && make WIN=$(WIN) WIN64=$(WIN64) sm=$(GPU_SM) && cd ..

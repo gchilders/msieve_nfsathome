@@ -1,6 +1,9 @@
-/* simple DSO interface for parallel simultaneous sort;
+/* simple DSO interface for parallel segmented sort;
    keys are 32- or 64-bit unsigned integers and values are
-   32-bit unsigned integers */
+   32-bit unsigned integers. The input struct assumes
+   many small-to-medium size arrays are batched together,
+   and the start and end offsets into a single unified
+   array are provided */
 
 #ifndef _SORT_ENGINE_H_
 #define _SORT_ENGINE_H_
@@ -14,15 +17,19 @@ extern "C"
 #endif
 
 typedef struct {
+	CUdeviceptr start_offsets;
+	CUdeviceptr end_offsets;
+
 	CUdeviceptr keys_in;
 	CUdeviceptr keys_in_scratch;
 	CUdeviceptr data_in;
 	CUdeviceptr data_in_scratch;
 	CUstream stream;
 
-	size_t num_elements;
 	size_t num_arrays;
+	size_t max_array_size;
 	int key_bits;
+	int sort_bits;
 } sort_data_t;
 
 typedef void * (*sort_engine_init_func)(void);

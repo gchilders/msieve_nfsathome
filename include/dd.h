@@ -104,6 +104,10 @@ static INLINE dd_t dd_set_dd(double hi, double lo) {
 	return dd;
 }
 
+static INLINE double dd_get_d(dd_t a) {
+	return a.hi;
+}
+
 /* addition */
 
 #define QUICK_TWO_SUM(a, b, sum, err) {		\
@@ -192,6 +196,12 @@ static INLINE double __fmsub (double a, double c, double b) {
 	(err) = __fmsub((a), (b), u);	\
 }
 
+#define TWO_SQR(a, prod, err) {		\
+	double u = (a) * (a);		\
+	(prod) = u;			\
+	(err) = __fmsub((a), (a), u);	\
+}
+
 #else
 
 #define SPLIT_CONST 134217729.0               /* = 2^27 + 1 */
@@ -213,6 +223,16 @@ static INLINE double __fmsub (double a, double c, double b) {
 		a_lo * b_lo;			\
 }
 
+#define TWO_SQR(a, prod, err) {			\
+	double a_hi, a_lo;			\
+	double u = (a) * (a);			\
+	SPLIT((a), a_hi, a_lo);			\
+	(prod) = u;				\
+	(err) = ((a_hi * a_hi - u) + 		\
+		2.0 * a_hi * a_lo) +		\
+		a_lo * a_lo;			\
+}
+
 #endif
 
 
@@ -226,10 +246,28 @@ static INLINE dd_t dd_mul_d(dd_t a, double b) {
 	return dd_set_dd(p1, p2);
 }
 
+static INLINE dd_t dd_sqr_dd(dd_t a) {
+
+	double p1, p2;
+
+	TWO_SQR(a.hi, p1, p2);
+	p2 += (2.0 * a.hi * a.lo);
+	p2 += (a.lo * a.lo);
+	QUICK_TWO_SUM(p1, p2, p1, p2);
+	return dd_set_dd(p1, p2);
+}
+
 static INLINE dd_t dd_mul_dxd(double a, double b) {
 
 	double p, e;
 	TWO_PROD(a, b, p, e);
+	return dd_set_dd(p, e);
+}
+
+static INLINE dd_t dd_sqr_dxd(double a) {
+
+	double p, e;
+	TWO_SQR(a, p, e);
 	return dd_set_dd(p, e);
 }
 
@@ -314,6 +352,19 @@ static INLINE dd_t dd_div_dd(dd_t a, dd_t b) {
 static INLINE dd_t dd_neg(dd_t a) {
 
 	return dd_set_dd(-a.hi, -a.lo);
+}
+
+static INLINE dd_t dd_abs(dd_t a) {
+	if (a.hi < 0)
+		return dd_neg(a);
+	return a;
+}
+
+static INLINE dd_t dd_sqrt(dd_t a) {
+	double x = 1.0 / sqrt(a.hi);
+	double ax = a.hi * x;
+	dd_t t = dd_sub_dd(a, dd_sqr_dxd(ax));
+	return dd_add_d(dd_set_d(ax), t.hi * (x * 0.5));
 }
 
 static INLINE int32 dd_cmp_d(dd_t a, double b) {
@@ -409,6 +460,14 @@ static INLINE void dd_dd2mp(dd_t d, mp_t *x) {
 		mp_d2mp(&d.lo, &x2);
 		mp_add(&x1, &x2, x);
 	}
+}
+
+static inline void dd_dd2gmp(dd_t d, mpz_t out, mpz_t scratch) {
+
+	double f = floor(d.hi + 0.5);
+	mpz_set_d(out, f);
+	mpz_set_d(scratch, d.hi - f + d.lo);
+	mpz_add(out, out, scratch);
 }
 
 #ifdef __cplusplus

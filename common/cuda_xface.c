@@ -17,42 +17,6 @@ $Id$
 #ifdef  HAVE_CUDA
 
 /*------------------------------------------------------------------------*/
-char *
-cuGetErrorMessage(CUresult result) 
-{
-	switch (result) {
-	case CUDA_SUCCESS: return "CUDA_SUCCESS";
-	case CUDA_ERROR_INVALID_VALUE: return "CUDA_ERROR_INVALID_VALUE";
-	case CUDA_ERROR_OUT_OF_MEMORY: return "CUDA_ERROR_OUT_OF_MEMORY";
-	case CUDA_ERROR_NOT_INITIALIZED: return "CUDA_ERROR_NOT_INITIALIZED";
-	case CUDA_ERROR_DEINITIALIZED: return "CUDA_ERROR_DEINITIALIZED";
-	case CUDA_ERROR_NO_DEVICE: return "CUDA_ERROR_NO_DEVICE";
-	case CUDA_ERROR_INVALID_DEVICE: return "CUDA_ERROR_INVALID_DEVICE";
-	case CUDA_ERROR_INVALID_IMAGE: return "CUDA_ERROR_INVALID_IMAGE";
-	case CUDA_ERROR_INVALID_CONTEXT: return "CUDA_ERROR_INVALID_CONTEXT";
-	case CUDA_ERROR_CONTEXT_ALREADY_CURRENT: return "CUDA_ERROR_CONTEXT_ALREADY_CURRENT";
-	case CUDA_ERROR_MAP_FAILED: return "CUDA_ERROR_MAP_FAILED";
-	case CUDA_ERROR_UNMAP_FAILED: return "CUDA_ERROR_UNMAP_FAILED";
-	case CUDA_ERROR_ARRAY_IS_MAPPED: return "CUDA_ERROR_ARRAY_IS_MAPPED";
-	case CUDA_ERROR_ALREADY_MAPPED: return "CUDA_ERROR_ALREADY_MAPPED";
-	case CUDA_ERROR_NO_BINARY_FOR_GPU: return "CUDA_ERROR_NO_BINARY_FOR_GPU";
-	case CUDA_ERROR_ALREADY_ACQUIRED: return "CUDA_ERROR_ALREADY_ACQUIRED";
-	case CUDA_ERROR_NOT_MAPPED: return "CUDA_ERROR_NOT_MAPPED";
-	case CUDA_ERROR_INVALID_SOURCE: return "CUDA_ERROR_INVALID_SOURCE";
-	case CUDA_ERROR_FILE_NOT_FOUND: return "CUDA_ERROR_FILE_NOT_FOUND";
-	case CUDA_ERROR_INVALID_HANDLE: return "CUDA_ERROR_INVALID_HANDLE";
-	case CUDA_ERROR_NOT_FOUND: return "CUDA_ERROR_NOT_FOUND";
-	case CUDA_ERROR_NOT_READY: return "CUDA_ERROR_NOT_READY";
-	case CUDA_ERROR_LAUNCH_FAILED: return "CUDA_ERROR_LAUNCH_FAILED";
-	case CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES: return "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES";
-	case CUDA_ERROR_LAUNCH_TIMEOUT: return "CUDA_ERROR_LAUNCH_TIMEOUT";
-	case CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING: return "CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING";
-	case CUDA_ERROR_UNKNOWN: return "CUDA_ERROR_UNKNOWN";
-	default: return "unexpected error";
-	}
-}
-
-/*------------------------------------------------------------------------*/
 void
 gpu_init(gpu_config_t *config)
 {
@@ -113,12 +77,8 @@ gpu_init(gpu_config_t *config)
 
 /*------------------------------------------------------------------------*/
 void gpu_launch_init(CUmodule gpu_module, const char *func_name,
-			const gpu_arg_type_list_t *arg_desc,
 			gpu_launch_t *launch)
 {
-	uint32 i;
-	int32 j;
-
 	memset(launch, 0, sizeof(gpu_launch_t));
 
 	CUDA_TRY(cuModuleGetFunction(&launch->kernel_func,
@@ -128,89 +88,13 @@ void gpu_launch_init(CUmodule gpu_module, const char *func_name,
 			CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
 			launch->kernel_func))
 
-	launch->arg_desc = *arg_desc;
+	CUDA_TRY(cuFuncGetAttribute(&launch->num_regs,
+			CU_FUNC_ATTRIBUTE_NUM_REGS,
+			launch->kernel_func))
 
-	for (i = 0, j = 0; i < arg_desc->num_args; i++) {
-
-		switch(arg_desc->arg_type[i]) {
-		case GPU_ARG_PTR: 
-			CUDA_ALIGN_PARAM(j, __alignof(void *));
-			launch->arg_offsets[i] = j;
-			j += sizeof(void *);
-			break;
-
-		case GPU_ARG_INT32: 
-		case GPU_ARG_UINT32: 
-			CUDA_ALIGN_PARAM(j, __alignof(uint32));
-			launch->arg_offsets[i] = j;
-			j += sizeof(uint32);
-			break;
-
-		case GPU_ARG_INT64:
-		case GPU_ARG_UINT64:
-			CUDA_ALIGN_PARAM(j, __alignof(uint64));
-			launch->arg_offsets[i] = j;
-			j += sizeof(uint64);
-			break;
-
-		default:
-			printf("unknown GPU argument type\n");
-			exit(-1);
-		}
-	}
-
-	CUDA_TRY(cuParamSetSize(launch->kernel_func, j))
-}
-
-/*------------------------------------------------------------------------*/
-void gpu_launch_set(gpu_launch_t *launch, gpu_arg_t *args)
-{
-	uint32 i;
-
-	for (i = 0; i < launch->arg_desc.num_args; i++) {
-
-		switch(launch->arg_desc.arg_type[i]) {
-
-		case GPU_ARG_PTR: 
-		{
-			void *gpu_ptr = (void *)(size_t)(args[i].ptr_arg);
-			CUDA_TRY(cuParamSetv(launch->kernel_func,
-					launch->arg_offsets[i],
-					&gpu_ptr, sizeof(gpu_ptr)))
-			break;
-		}
-
-		case GPU_ARG_INT64:
-			CUDA_TRY(cuParamSetv(launch->kernel_func,
-					launch->arg_offsets[i],
-					&args[i].int64_arg, 
-					sizeof(args[i].int64_arg)))
-			break;
-
-		case GPU_ARG_UINT64:
-			CUDA_TRY(cuParamSetv(launch->kernel_func,
-					launch->arg_offsets[i],
-					&args[i].uint64_arg, 
-					sizeof(args[i].uint64_arg)))
-			break;
-
-		case GPU_ARG_INT32: 
-			CUDA_TRY(cuParamSeti(launch->kernel_func,
-					launch->arg_offsets[i],
-					args[i].int32_arg))
-			break;
-
-		case GPU_ARG_UINT32: 
-			CUDA_TRY(cuParamSeti(launch->kernel_func,
-					launch->arg_offsets[i],
-					(int)args[i].uint32_arg))
-			break;
-
-		default:
-			printf("unknown GPU argument type\n");
-			exit(-1);
-		}
-	}
+	CUDA_TRY(cuFuncGetAttribute(&launch->static_shared_mem,
+			CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+			launch->kernel_func))
 }
 
 #endif

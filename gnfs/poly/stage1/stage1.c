@@ -20,7 +20,7 @@ $Id$
 static void
 stage1_bounds_update(poly_search_t *poly, poly_coeff_t *c)
 {
-	/* determine the parametrs for the collision search,
+	/* determine the parameters for the collision search,
 	   given one leading algebraic coefficient a_d */
 
 	uint32 degree = poly->degree;
@@ -74,32 +74,72 @@ stage1_bounds_update(poly_search_t *poly, poly_coeff_t *c)
 }
 
 /*------------------------------------------------------------------------*/
-uint32
-handle_collision(poly_coeff_t *c, uint64 p, uint32 special_q,
-		uint64 special_q_root, int64 res)
+/* infrastructure for submitting stage 1 hits to the stage 2 thread pool */
+
+typedef struct {
+	stage1_callback_t callback;
+	void *callback_data;
+
+	mpz_t ad;
+	mpz_t p;
+	mpz_t m;
+} stage1_hit_data_t;
+
+static void
+stage1_hit_free(void *data, int threadid)
+{
+	stage1_hit_data_t *hit_data = (stage1_hit_data_t *)data;
+
+	mpz_clear(hit_data->ad);
+	mpz_clear(hit_data->p);
+	mpz_clear(hit_data->m);
+	free(hit_data);
+}
+
+static void
+stage1_hit_run(void *data, int threadid)
+{
+	stage1_hit_data_t *hit_data = (stage1_hit_data_t *)data;
+
+	hit_data->callback(hit_data->ad,
+			   hit_data->p,
+			   hit_data->m,
+			   hit_data->callback_data);
+}
+
+void
+handle_collision(task_data_t *task, 
+		uint64 p, uint64 special_q,
+		uint128 special_q_root, int64 res)
 {
 	/* the proposed rational coefficient is p*special_q;
 	   p and special_q must be coprime. The 'trivial
 	   special q' has special_q = 1 and special_q_root = 0 */
 
+	poly_coeff_t *c = task->c;
 	uint64_2gmp(p, c->p);
-	mpz_gcd_ui(c->tmp1, c->p, special_q);
-	if (mpz_cmp_ui(c->tmp1, 1))
-		return 0;
+	uint64_2gmp(special_q, c->tmp1);
+	mpz_gcd(c->tmp2, c->p, c->tmp1);
+	if (mpz_cmp_ui(c->tmp2, 1))
+		return;
 
-	mpz_mul_ui(c->p, c->p, (unsigned long)special_q);
+	mpz_mul(c->p, c->p, c->tmp1);
 
 	/* the corresponding correction to trans_m0 is 
 	   special_q_root + res * special_q^2, and can be
 	   positive or negative */
 
-	uint64_2gmp(special_q_root, c->tmp1);
+	mpz_import(c->tmp3, 4, -1, sizeof(uint32), 0, 0, special_q_root.w);
 	int64_2gmp(res, c->tmp2);
-	mpz_set_ui(c->tmp3, special_q);
 
-	mpz_mul(c->tmp3, c->tmp3, c->tmp3);
-	mpz_addmul(c->tmp1, c->tmp2, c->tmp3);
-	mpz_add(c->m, c->trans_m0, c->tmp1);
+	mpz_mul(c->tmp1, c->tmp1, c->tmp1);
+	mpz_addmul(c->tmp3, c->tmp2, c->tmp1);
+	if (fabs(mpz_get_d(c->tmp3)) >
+	    c->coeff_max / c->m0 * mpz_get_d(c->p) * mpz_get_d(c->p)) {
+
+		return;
+	} 
+	mpz_add(c->m, c->trans_m0, c->tmp3);
 
 	/* a lot can go wrong before this function is called!
 	   Check that Kleinjung's modular condition is satisfied */
@@ -110,7 +150,7 @@ handle_collision(poly_coeff_t *c, uint64 p, uint32 special_q,
 	mpz_tdiv_r(c->tmp3, c->tmp1, c->tmp2);
 	if (mpz_cmp_ui(c->tmp3, 0)) {
 		gmp_printf("crap %Zd %Zd %Zd\n", c->high_coeff, c->p, c->m);
-		return 0;
+		return;
 	}
 
 	/* the pair works, now translate the computed m back
@@ -142,7 +182,29 @@ handle_collision(poly_coeff_t *c, uint64 p, uint32 special_q,
 	/* solve for real_m */
 	mpz_submul(c->m, c->tmp2, c->p);
 	mpz_tdiv_q(c->m, c->m, c->tmp1);
-	return 1;
+
+	{
+		/* submit the hit to the stage 2 thread pool */
+
+		task_control_t task_control;
+		stage1_sieve_data_t *d = task->d;
+		stage1_hit_data_t *hit_data = (stage1_hit_data_t *)
+					xmalloc(sizeof(stage1_hit_data_t));
+
+		hit_data->callback = d->poly->callback;
+		hit_data->callback_data = d->poly->callback_data;
+		mpz_init_set(hit_data->ad, c->high_coeff);
+		mpz_init_set(hit_data->p, c->p);
+		mpz_init_set(hit_data->m, c->m);
+
+		task_control.init = NULL;
+		task_control.run = stage1_hit_run;
+		task_control.shutdown = stage1_hit_free;
+		task_control.data = hit_data;
+
+		threadpool_add_task(d->stage2_threadpool,
+					&task_control, 1);
+	}
 }
 
 /*------------------------------------------------------------------------*/
@@ -234,7 +296,6 @@ typedef struct {
 	uint32 high_coeff_power_limit;
 } sieve_t;
 
-/*------------------------------------------------------------------------*/
 static void
 sieve_ad_block(sieve_t *sieve, poly_search_t *poly)
 {
@@ -414,19 +475,262 @@ free_ad_sieve(sieve_t *sieve)
 
 /*------------------------------------------------------------------------*/
 static void
-search_coeffs(msieve_obj *obj, poly_search_t *poly, uint32 deadline)
+stage1_sieve_data_init(stage1_sieve_data_t *d, 
+		msieve_obj *obj, poly_search_t *poly)
+{
+	uint32 i;
+	uint32 num_threads;
+	thread_control_t thread_control;
+
+	d->obj = obj;
+	d->poly = poly;
+
+	/* account for multiple threads; we allocate a thread pool
+	   with a number of threads requested, where each thread
+	   deals with a single leading coefficient. We also allocate
+	   another thread pool with a single thread, that runs stage
+	   2. Eventually the latter can be made more concurrent. */
+
+#ifdef HAVE_CUDA
+	num_threads = MAX(1, obj->num_threads);
+	d->num_threads = num_threads = MIN(4, num_threads);
+	d->hw_data = gpu_sieve_data_init(obj, d->num_threads);
+
+	thread_control.init = gpu_thread_data_init;
+	thread_control.shutdown = gpu_thread_data_free;
+	thread_control.data = d;
+#else
+	d->num_threads = num_threads = MAX(1, obj->num_threads);
+
+	thread_control.init = cpu_thread_data_init;
+	thread_control.shutdown = cpu_thread_data_free;
+	thread_control.data = d;
+#endif
+
+	d->threads = (stage1_sieve_thread_data_t *)xcalloc(
+					num_threads,
+					sizeof(stage1_sieve_thread_data_t));
+	for (i = 0; i < num_threads; i++) {
+		d->threads[i].sieve_p_fb = sieve_fb_alloc();
+		d->threads[i].sieve_q_fb = sieve_fb_alloc();
+	}
+
+	d->stage1_threadpool = threadpool_init(num_threads,
+					MAX(10, num_threads),
+					&thread_control);
+
+	thread_control.init = NULL;
+	thread_control.shutdown = NULL;
+	thread_control.data = NULL;
+	d->stage2_threadpool = threadpool_init(1, 1000, &thread_control);
+}
+
+/*------------------------------------------------------------------------*/
+void stage1_sieve_data_free(stage1_sieve_data_t *d)
+{
+	uint32 i;
+
+	if (!(d->obj->flags & MSIEVE_FLAG_STOP_SIEVING)) {
+		/* we're allowed to try to shut down gracefully */
+
+		threadpool_drain(d->stage1_threadpool, 1);
+	}
+
+	/* shut down the stage 1 threadpool first, since
+	   we don't want it feeding the stage 2 threadpool
+	   after it has been freed */
+
+	threadpool_free(d->stage1_threadpool);
+	threadpool_free(d->stage2_threadpool);
+
+	for (i = 0; i < d->num_threads; i++) {
+		sieve_fb_free(d->threads[i].sieve_p_fb);
+		sieve_fb_free(d->threads[i].sieve_q_fb);
+	}
+	free(d->threads);
+
+#ifdef HAVE_CUDA
+	gpu_sieve_data_free(d->hw_data);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
+search_coeff_core(task_data_t * task, uint32 threadid)
+{
+	msieve_obj *obj = task->obj;
+	poly_coeff_t *c = task->c;
+	stage1_sieve_data_t *d = task->d;
+	uint32 degree = d->poly->degree;
+	uint32 num_pieces;
+	uint32 p_min, p_max;
+	uint64 special_q_min, special_q_max;
+	uint64 special_q_min2, special_q_max2;
+	uint32 special_q_fb_max;
+
+	/* Kleinjung shows that the third-to-largest algebraic
+	   polynomial coefficient is of size approximately
+
+	             (correction to m0) * m0
+		    --------------------------
+		    (leading rational coeff)^2
+	
+	   We have a bound 'coeff_max' on what this number is 
+	   supposed to be, and we know m0 and an upper bound on 
+	   the size of the leading rational coefficient P. Let 
+	   P = p1*p2*q, where p1 and p2 are drawn from a fixed
+	   set of candidates, and q (the 'special-q') is arbitrary
+	   except that gcd(q,p1,p2)=1. Then the correction to
+	   m0 is < q0 + 0.5 * q^2 * max(p1,p2)^2 so that
+
+	   coeff_max   0.5 * q^2 * max(p1,p2)^2
+	   --------- < ------------------------ 
+	      m0         (q * min(p1,p2)^2)^2
+
+	   if p_max = P_SCALE * p_min then
+
+	             0.5 * m0 * P_SCALE^4
+	   p_max^2 < --------------------
+	                  coeff_max
+	*/
+
+	p_max = MIN(MAX_P, sqrt(c->p_size_max));
+	p_max = MIN(p_max, P_SCALE * P_SCALE *
+			sqrt(0.5 * c->m0 / c->coeff_max));
+	p_min = MAX(1, p_max / P_SCALE);
+
+	special_q_max = MIN(MAX_SPECIAL_Q, 
+			    c->p_size_max / p_min / p_min);
+	special_q_max = MAX(special_q_max, 1);
+	special_q_min = 1;
+
+	/* set up the special q factory; special-q may have 
+	   arbitrary factors, but many small factors are 
+	   preferred since that will allow for many more roots
+	   per special q, so we choose the factors to be as 
+	   small as possible */
+
+	special_q_fb_max = MIN(200000, special_q_max);
+	sieve_fb_init(d->threads[threadid].sieve_q_fb, c,
+			2, special_q_fb_max,
+			1, degree,
+			1);
+
+	/* because special-q can have any factors, we require that
+	   the progressions we generate use p that have somewhat
+	   large factors. This minimizes the chance that a given
+	   special-q has factors in common with many progressions
+	   in the set */
+
+	sieve_fb_init(d->threads[threadid].sieve_p_fb, c, 
+			100, 5000,
+			1, degree,
+		       	0);
+
+	/* large search problems can be randomized so that
+	   multiple runs over the same range of leading
+	   a_d will likely generate different results */
+
+	num_pieces = 1;
+	if (special_q_max - special_q_min > 500000)
+		num_pieces = MIN(200, (double)special_q_max * p_max
+				/ log(special_q_max) / log(p_max)
+				/ 3e10);
+
+	if (num_pieces > 51) { /* randomize the special_q range */
+		uint32 piece_length = (special_q_max - special_q_min)
+				/ num_pieces;
+		uint32 piece = get_rand(&obj->seed1, &obj->seed2)
+				% num_pieces;
+        piece = 100;
+		special_q_min2 = special_q_min + piece * piece_length;
+		special_q_max2 = special_q_min2 + piece_length;
+	}
+	else {
+		special_q_min2 = special_q_min;
+		special_q_max2 = special_q_max;
+	}
+
+	gmp_printf("coeff %Zd specialq %" PRId64 " - %" PRId64 " p %u - %u\n",
+			c->high_coeff,
+			special_q_min2, special_q_max2,
+			p_min, p_max);
+
+#ifdef HAVE_CUDA
+	stage1_specialq_gpu(task, threadid,
+			special_q_min2, special_q_max2, 
+			p_min, p_max);
+#else
+	stage1_specialq_cpu(task, threadid,
+			special_q_min2, special_q_max2, 
+			p_min, p_max);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+/* infrastructure for submitting new leading
+   coeffs to the stage 1 thread pool */
+
+static void
+task_data_free(void *data, int threadid)
+{
+	task_data_t *task_data = (task_data_t *)data;
+
+	poly_coeff_free(task_data->c);
+	free(task_data);
+}
+
+static void
+task_data_run(void *data, int threadid)
+{
+	task_data_t *task = (task_data_t *)data;
+
+	search_coeff_core(task, threadid);
+}
+
+static double search_coeff_async(stage1_sieve_data_t * d,
+			poly_coeff_t *c, double coeff_deadline)
+{
+	/* submit a leading coefficient asynchronously to the
+	   thread pool; we copy the coefficient so the input
+	   one can be overwritten by calling code */
+
+	uint32 i;
+	task_control_t task_control;
+	task_data_t *task_data = (task_data_t *)xmalloc(sizeof(task_data_t));
+	poly_coeff_t *c2 = poly_coeff_init();
+	double cumulative_elapsed = 0;
+
+	poly_coeff_copy(c2, c);
+
+	task_data->obj = d->obj;
+	task_data->c = c2;
+	task_data->d = d;
+	task_data->coeff_deadline = coeff_deadline;
+
+	task_control.init = NULL;
+	task_control.run = task_data_run;
+	task_control.shutdown = task_data_free;
+	task_control.data = task_data;
+
+	threadpool_add_task(d->stage1_threadpool, &task_control, 1);
+
+	for (i = 0; i < d->num_threads; i++)
+		cumulative_elapsed += d->threads[i].cumulative_elapsed;
+	return cumulative_elapsed;
+}
+
+/*------------------------------------------------------------------------*/
+static void
+search_coeffs(stage1_sieve_data_t *d, uint32 deadline)
 {
 	double deadline_per_coeff;
 	double cumulative_time = 0;
 	sieve_t ad_sieve;
+	poly_search_t *poly = d->poly;
 	poly_coeff_t *c = poly_coeff_init();
-#ifdef HAVE_CUDA
-	void *gpu_data = gpu_data_init(obj, poly);
-#endif
 
 	deadline_per_coeff = 8640000;
-	printf("deadline: %.0lf CPU-seconds per coefficient\n",
-					deadline_per_coeff);
 
 	/* set up lower limit on a_d */
 
@@ -440,8 +744,6 @@ search_coeffs(msieve_obj *obj, poly_search_t *poly, uint32 deadline)
 			ad_sieve.high_coeff_multiplier);
 
 	while (1) {
-		double elapsed;
-
 		/* we only use a_d which are composed of
 		   many small prime factors, in order to
 		   have lots of projective roots going
@@ -455,18 +757,12 @@ search_coeffs(msieve_obj *obj, poly_search_t *poly, uint32 deadline)
 
 		stage1_bounds_update(poly, c);
 
-		/* finally, sieve for polynomials using
-		   Kleinjung's improved algorithm */
+		/* execute search */
 
-#ifdef HAVE_CUDA
-		cumulative_time = sieve_lattice_gpu(obj, poly, c,
-					gpu_data, deadline_per_coeff);
-#else
-		elapsed = sieve_lattice_cpu(obj, poly, c, deadline_per_coeff);
-		cumulative_time += elapsed;
-#endif
+		cumulative_time = search_coeff_async(
+					d, c, deadline_per_coeff);
 
-		if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
+		if (d->obj->flags & MSIEVE_FLAG_STOP_SIEVING)
 			break;
 
 		if (deadline && cumulative_time > deadline)
@@ -474,9 +770,6 @@ search_coeffs(msieve_obj *obj, poly_search_t *poly, uint32 deadline)
 	}
 
 	free_ad_sieve(&ad_sieve);
-#ifdef HAVE_CUDA
-	gpu_data_free(gpu_data);
-#endif
 	poly_coeff_free(c);
 }
 
@@ -509,10 +802,13 @@ poly_stage1_run(msieve_obj *obj, poly_stage1_t *data)
 	/* pass external configuration in and run the search */
 
 	poly_search_t poly;
+	stage1_sieve_data_t sieve_data;
 
 	poly_search_init(&poly, data);
+	stage1_sieve_data_init(&sieve_data, obj, &poly);
 
-	search_coeffs(obj, &poly, data->deadline);
+	search_coeffs(&sieve_data, data->deadline);
 
+	stage1_sieve_data_free(&sieve_data);
 	poly_search_free(&poly);
 }

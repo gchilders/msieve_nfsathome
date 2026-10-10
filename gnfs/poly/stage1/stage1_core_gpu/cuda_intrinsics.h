@@ -12,66 +12,66 @@ benefit from your work.
 $Id$
 --------------------------------------------------------------------*/
 
-#if defined(__CUDACC__) && !defined(CUDA_INTRINSICS_H)
+#if !defined(CUDA_INTRINSICS_H)
 #define CUDA_INTRINSICS_H
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif
-
+typedef char int8;
+typedef unsigned char uint8;
+typedef short int16;
+typedef unsigned short uint16;
 typedef int int32;
 typedef unsigned int uint32;
 typedef unsigned long long uint64;
 typedef long long int64;
 
+/* 128-bit integers */
+
+typedef struct {
+	uint32 w[4];
+} uint128;
+
 /*------------------- Low-level functions ------------------------------*/
 
-__device__ void
-accum3(uint32 &a0, uint32 &a1, uint32 &a2,
+__device__ inline void
+accum(uint32 &a0, uint32 &a1, uint32 &a2,
 	uint32 b0, uint32 b1) {
 
-	asm("add.cc.u32 %0, %0, %3;   /* inline */   \n\t"
-	    "addc.cc.u32 %1, %1, %4;   /* inline */   \n\t"
-	    "addc.u32 %2, %2, %5;   /* inline */   \n\t"
+	asm("sub.cc.u32 %0, %0, %3;   /* inline */   \n\t"
+	    "subc.cc.u32 %1, %1, %4;   /* inline */   \n\t"
+	    "subc.u32 %2, %2, %5;   /* inline */   \n\t"
 		: "+r"(a0), "+r"(a1), "+r"(a2)
 		: "r"(b0), "r"(b1), "r"(0) );
 }
 
-__device__ void
-accum3_shift(uint32 &a0, uint32 &a1, uint32 &a2,
-	uint32 b0, uint32 b1) {
+__device__ inline void
+accum(uint64 &a0, uint64 &a1, uint64 &a2,
+	uint64 b0, uint64 b1) {
 
-	asm("add.cc.u32 %0, %1, %3;   /* inline */   \n\t"
-	    "addc.cc.u32 %1, %2, %4;   /* inline */   \n\t"
-	    "addc.u32 %2, %5, %5;   /* inline */   \n\t"
-		: "=r"(a0), "+r"(a1), "+r"(a2)
-		: "r"(b0), "r"(b1), "r"(0) );
+	asm("sub.cc.u64 %0, %0, %3;   /* inline */   \n\t"
+	    "subc.cc.u64 %1, %1, %4;   /* inline */   \n\t"
+	    "subc.u64 %2, %2, %5;   /* inline */   \n\t"
+		: "+l"(a0), "+l"(a1), "+l"(a2)
+		: "l"(b0), "l"(b1), "l"((uint64)(0)) );
 }
 
 /*----------------- Squaring ----------------------------------------*/
 
-__device__ uint64 
+__device__ inline uint64 
 wide_sqr32(uint32 a)
 {
-	uint32 a0, a1;
+	uint64 aa;
 
-	asm("{ .reg .u64 %dprod; \n\t"
-	    "mul.wide.u32 %dprod, %2, %2; \n\t"
-	    "cvt.u32.u64 %0, %dprod;      \n\t"
-	    "shr.u64 %dprod, %dprod, 32;  \n\t"
-	    "cvt.u32.u64 %1, %dprod;      \n\t"
-	    "}                   \n\t"
-	    : "=r"(a0), "=r"(a1)
+	asm("mul.wide.u32 %0, %1, %1; /* inline */ \n\t"
+	    : "=l"(aa)
 	    : "r"(a));
 
-	return (uint64)a1 << 32 | a0;
+	return aa;
 }
 
 /* -------------------- Modular subtraction ------------------------*/
 
-__device__ uint32 
-modsub32(uint32 a, uint32 b, uint32 p) 
+__device__ inline uint32 
+modsub(uint32 a, uint32 b, uint32 p) 
 {
 	uint32 r;
 
@@ -89,51 +89,59 @@ modsub32(uint32 a, uint32 b, uint32 p)
 	return r;
 }
 
-__device__ uint64 
-modsub64(uint64 a, uint64 b, uint64 p) 
+__device__ inline uint64 
+modsub(uint64 a, uint64 b, uint64 p) 
 {
-	uint32 r0, r1;
-	uint32 a0 = (uint32)a;
-	uint32 a1 = (uint32)(a >> 32);
-	uint32 b0 = (uint32)b;
-	uint32 b1 = (uint32)(b >> 32);
-	uint32 p0 = (uint32)p;
-	uint32 p1 = (uint32)(p >> 32);
+	uint64 r;
 
 	asm("{  \n\t"
 	    ".reg .pred %pborrow;           \n\t"
-	    ".reg .u32 %borrow;           \n\t"
-	    "mov.b32 %borrow, 0;           \n\t"
-	    "sub.cc.u32 %0, %2, %4;        \n\t"
-	    "subc.cc.u32 %1, %3, %5;        \n\t"
-	    "subc.u32 %borrow, %borrow, 0; \n\t"
-	    "setp.ne.u32 %pborrow, %borrow, 0;  \n\t"
-	    "@%pborrow add.cc.u32 %0, %0, %6; \n\t"
-	    "@%pborrow addc.u32 %1, %1, %7; \n\t"
+	    ".reg .u64 %borrow;           \n\t"
+	    "mov.b64 %borrow, 0;           \n\t"
+	    "sub.cc.u64 %0, %1, %2;        \n\t"
+	    "subc.u64 %borrow, %borrow, 0; \n\t"
+	    "setp.ne.u64 %pborrow, %borrow, 0;  \n\t"
+	    "@%pborrow add.u64 %0, %0, %3; \n\t"
 	    "} \n\t"
-	    : "=r"(r0), "=r"(r1)
-	    : "r"(a0), "r"(a1), 
-	      "r"(b0), "r"(b1), 
-	      "r"(p0), "r"(p1));
+	    : "=l"(r) : "l"(a), "l"(b), "l"(p) );
 
-	return (uint64)r1 << 32 | r0;
+	return r;
 }
 
 /*------------------------------- GCD --------------------------------*/
-__device__  uint32
-gcd32(uint32 x, uint32 y) {
+__device__ inline uint32
+gcd(uint32 x, uint32 y) {
 
 	/* assumes x and y are odd and nonzero */
 
-	uint32 u = x; 
+	uint32 u = x;
 	uint32 v = y;
 
 	do {
-		uint32 shift = 31 - __clz(v & -v);
-		v = v >> shift;
+		v >>= __ffs(v) - 1;
 
-		x = min(u, v);
-		y = max(u, v);
+		x = umin(u, v);
+		y = umax(u, v);
+		u = x;
+		v = y - x;
+	} while (v != 0);
+
+	return u;
+}
+
+__device__ inline uint64
+gcd(uint64 x, uint64 y) {
+
+	/* assumes x and y are odd and nonzero */
+
+	uint64 u = x;
+	uint64 v = y;
+
+	do {
+		v >>= __ffsll(v) - 1;
+
+		x = ullmin(u, v);
+		y = ullmax(u, v);
 		u = x;
 		v = y - x;
 	} while (v != 0);
@@ -143,8 +151,8 @@ gcd32(uint32 x, uint32 y) {
 
 /*-------------------------- Modular inverse -------------------------*/
 
-__device__ uint32 
-modinv32(uint32 a, uint32 p) {
+__device__ inline uint32 
+modinv(uint32 a, uint32 p) {
 
 	uint32 ps1, ps2, dividend, divisor, rem, q, t;
 	uint32 parity;
@@ -183,8 +191,8 @@ modinv32(uint32 a, uint32 p) {
 		return p - ps1;
 }
 
-__device__ uint64 
-modinv64(uint64 a, uint64 p) {
+__device__ inline uint64 
+modinv(uint64 a, uint64 p) {
 
 	uint64 ps1, ps2, dividend, divisor, rem, q, t;
 	uint32 parity;
@@ -224,9 +232,8 @@ modinv64(uint64 a, uint64 p) {
 }
 
 /*------------------- Montgomery arithmetic --------------------------*/
-__device__ uint32 
-montmul32(uint32 a, uint32 b,
-		uint32 n, uint32 w) {
+__device__ inline uint32 
+montmul(uint32 a, uint32 b, uint32 n, uint32 w) {
 
 	uint32 acc0, acc1, acc2 = 0;
 	uint32 q;
@@ -240,120 +247,119 @@ montmul32(uint32 a, uint32 b,
 	prod_lo = q * n;
 	prod_hi = __umulhi(q, n);
 
-	accum3(acc0, acc1, acc2, prod_lo, prod_hi);
+	accum(acc0, acc1, acc2, prod_lo, prod_hi);
 
-	if (acc2 || acc1 >= n)
-		return acc1 - n;
+	if (acc2)
+		return acc1 + n;
 	else
 		return acc1;
 }
 
-__device__ uint64 
-montmul64(uint64 a, uint64 b,
-		uint64 n, uint32 w) {
+__device__ inline uint64 
+montmul(uint64 a, uint64 b, uint64 n, uint64 w) {
 
-	uint32 a0 = (uint32)a;
-	uint32 a1 = (uint32)(a >> 32);
-	uint32 b0 = (uint32)b;
-	uint32 b1 = (uint32)(b >> 32);
-	uint32 n0 = (uint32)n;
-	uint32 n1 = (uint32)(n >> 32);
-	uint32 acc0, acc1, acc2 = 0;
-	uint32 q0, q1;
-	uint32 prod_lo, prod_hi;
-	uint64 r;
+	uint64 acc0, acc1, acc2 = 0;
+	uint64 q;
+	uint64 prod_lo, prod_hi;
 
-	acc0 = a0 * b0;
-	acc1 = __umulhi(a0, b0);
-	q0 = acc0 * w;
-	prod_lo = q0 * n0;
-	prod_hi = __umulhi(q0, n0);
-	accum3(acc0, acc1, acc2, prod_lo, prod_hi);
+	acc0 = a * b;
+	acc1 = __umul64hi(a, b);
 
-	prod_lo = a0 * b1;
-	prod_hi = __umulhi(a0, b1);
-	accum3_shift(acc0, acc1, acc2, prod_lo, prod_hi);
-	prod_lo = a1 * b0;
-	prod_hi = __umulhi(a1, b0);
-	accum3(acc0, acc1, acc2, prod_lo, prod_hi);
-	prod_lo = q0 * n1;
-	prod_hi = __umulhi(q0, n1);
-	accum3(acc0, acc1, acc2, prod_lo, prod_hi);
-	q1 = acc0 * w;
-	prod_lo = q1 * n0;
-	prod_hi = __umulhi(q1, n0);
-	accum3(acc0, acc1, acc2, prod_lo, prod_hi);
+	q = acc0 * w;
 
-	prod_lo = a1 * b1;
-	prod_hi = __umulhi(a1, b1);
-	accum3_shift(acc0, acc1, acc2, prod_lo, prod_hi);
-	prod_lo = q1 * n1;
-	prod_hi = __umulhi(q1, n1);
-	accum3(acc0, acc1, acc2, prod_lo, prod_hi);
+	prod_lo = q * n;
+	prod_hi = __umul64hi(q, n);
 
-	r = (uint64)acc1 << 32 | acc0;
-	if (acc2 || r >= n)
-		return r - n;
+	accum(acc0, acc1, acc2, prod_lo, prod_hi);
+
+	if (acc2)
+		return acc1 + n;
 	else
-		return r;
+		return acc1;
 }
 
-/*------------------ Initializing Montgomery arithmetic -----------------*/
-__device__ uint32 
-montmul32_w(uint32 n) {
+/*-------------------------- Mod -------------------------------------*/
+/* The algorithm is from Ernst Mayer, "Efficient Long Division via
+   Montgomery Multiply. The quantity t below is 
+   2^(bits_in_numerator+bits_in_word) */
 
-	uint32 res = 2 + n;
-	res = res * (2 + n * res);
-	res = res * (2 + n * res);
-	res = res * (2 + n * res);
-	return res * (2 + n * res);
+__device__ inline uint32
+mod(uint64 num, uint32 t, uint32 n, uint32 w) {
+
+	uint32 x, rem, tmp;
+
+	x = (uint32)num;
+	tmp = x * w;
+	rem = __umulhi(tmp, n);
+	x = (uint32)(num >> 32);
+	tmp = x - rem;
+	tmp = tmp * w;
+	if (rem > x)
+		tmp++;
+	rem = __umulhi(tmp, n);
+	rem = montmul(rem, t, n, w);
+
+	if (rem == 0)
+		return 0;
+	else
+		return n - rem;
 }
 
-__device__ uint32 
-montmul32_r(uint32 n) {
+__device__ inline uint32
+mod(uint128 num, uint32 t, uint32 n, uint32 w) {
 
-	uint32 r0 = ((uint64)1 << 63) % n;
-	uint32 r1;
+	uint32 x, rem, tmp;
 
-	r1 = r0 + r0;
+	x = num.w[0];
+	tmp = x * w;
+	rem = __umulhi(tmp, n);
+	x = num.w[1];
+	tmp = x - rem;
+	tmp = tmp * w;
+	if (rem > x)
+		tmp++;
+	rem = __umulhi(tmp, n);
+	x = num.w[2];
+	tmp = x - rem;
+	tmp = tmp * w;
+	if (rem > x)
+		tmp++;
+	rem = __umulhi(tmp, n);
+	x = num.w[3];
+	tmp = x - rem;
+	tmp = tmp * w;
+	if (rem > x)
+		tmp++;
+	rem = __umulhi(tmp, n);
+	rem = montmul(rem, t, n, w);
 
-	if (r1 < r0)
-		r1 -= n;
-
-	return modsub32(r1, n, n);
+	if (rem == 0)
+		return 0;
+	else
+		return n - rem;
 }
 
-__device__ uint64 
-montmul64_r(uint64 n, uint32 w) {
+__device__ inline uint64
+mod(uint128 num, uint64 t, uint64 n, uint64 w) {
 
-	uint32 shift;
-	uint32 i;
-	uint64 shifted_n;
-	uint64 res;
+	uint64 x, rem, hi, tmp;
 
-	shift = __clzll(n);
-	shifted_n = n << shift;
-	res = -shifted_n;
+	x = (uint64)num.w[1] << 32 | num.w[0];
+	tmp = x * w;
+	hi = __umul64hi(tmp, n);
+	x = (uint64)num.w[3] << 32 | num.w[2];
+	tmp = x - hi;
+	tmp = tmp * w;
+	if (hi > x)
+		tmp++;
+	hi = __umul64hi(tmp, n);
+	rem = montmul(hi, t, n, w);
 
-	for (i = 64 - shift; i < 72; i++) {
-		if (res >> 63)
-			res = res + res - shifted_n;
-		else
-			res = res + res;
-
-		if (res >= shifted_n)
-			res -= shifted_n;
-	}
-
-	res = res >> shift;
-	res = montmul64(res, res, n, w);
-	res = montmul64(res, res, n, w);
-	return montmul64(res, res, n, w);
+	if (rem == 0)
+		return 0;
+	else
+		return n - rem;
 }
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* defined(__CUDACC__) && !defined(CUDA_INTRINSICS_H) */
+#endif /* !defined(CUDA_INTRINSICS_H) */
 
