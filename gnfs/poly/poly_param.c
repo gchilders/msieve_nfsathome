@@ -71,7 +71,8 @@ static const poly_param_t prebuilt_params_deg6[] = {
 };
 
 /*--------------------------------------------------------------------*/
-static void get_default_params(double digits, poly_param_t *params,
+static void get_default_params(double digits, uint32 degree,
+				poly_param_t *params,
 				const poly_param_t *defaults, 
 				uint32 num_default_entries) {
 
@@ -79,6 +80,7 @@ static void get_default_params(double digits, poly_param_t *params,
 	const poly_param_t *low, *high;
 	double j, k, dist;
 	double max_digits;
+	double e_max;
 
 	/* if the input is too small (large), give up */
 
@@ -110,10 +112,20 @@ static void get_default_params(double digits, poly_param_t *params,
 			           log(high->stage1_norm) * j) / dist);
 	params->stage2_norm = exp((log(low->stage2_norm) * k +
 			           log(high->stage2_norm) * j) / dist);
-	params->final_norm = exp((log(low->final_norm) * k +
-			           log(high->final_norm) * j) / dist);
 	params->deadline = exp((log(low->deadline) * k +
 			           log(high->deadline) * j) / dist);
+
+	/* we express the default E-value cutoff as 50% of the best
+	   record E-value encountered so far from polynomial selection
+	   runs by mersenneforum.org participants */
+
+	switch (degree) {
+		case 4: e_max = 0.0625 * digits + 1.69; break;
+		case 5: e_max = 0.0638 * digits + 1.4959; break;
+		case 6: e_max = 0.0579 * digits + 2.6509; break;
+	}
+	e_max = exp(-log(10.0) * e_max); 
+	params->final_norm = (degree == 4) ? e_max : 0.5 * e_max;
 }
 
 /*------------------------------------------------------------------*/
@@ -123,12 +135,11 @@ void get_poly_params(msieve_obj *obj, mpz_t n,
 
 	poly_param_t params;
 	double digits = log(mpz_get_d(n)) / log(10.0);
-
 	uint32 degree = 0;
 
 	memset(&params, 0, sizeof(params));
 
-	/* see if the degree is specified */
+	/* see if the degree is specifiedl if not, choose it automatically */
 
 	if (obj->nfs_args != NULL) {
 		const char *tmp = strstr(obj->nfs_args, "polydegree=");
@@ -138,12 +149,7 @@ void get_poly_params(msieve_obj *obj, mpz_t n,
 			logprintf(obj, "setting degree to %u\n", degree);
 		}
 	}
-
-	/* if not, choose the degree automatically */
-
 	if (degree == 0) {
-		uint32 bits = mpz_sizeinbase(n, 2);
-
 		if (digits < 108.0)
 			degree = 4;
 		else if (digits < 220.0)
@@ -156,19 +162,22 @@ void get_poly_params(msieve_obj *obj, mpz_t n,
 
 	switch (degree) {
 	case 4:
-		get_default_params(digits, &params, prebuilt_params_deg4,
+		get_default_params(digits, degree, &params, 
+				prebuilt_params_deg4,
 				sizeof(prebuilt_params_deg4) / 
 					sizeof(poly_param_t));
 		break;
 
 	case 5:
-		get_default_params(digits, &params, prebuilt_params_deg5,
+		get_default_params(digits, degree, &params, 
+				prebuilt_params_deg5,
 				sizeof(prebuilt_params_deg5) / 
 					sizeof(poly_param_t));
 		break;
 
 	case 6:
-		get_default_params(digits, &params, prebuilt_params_deg6,
+		get_default_params(digits, degree, &params, 
+				prebuilt_params_deg6,
 				sizeof(prebuilt_params_deg6) / 
 					sizeof(poly_param_t));
 		break;
@@ -177,6 +186,9 @@ void get_poly_params(msieve_obj *obj, mpz_t n,
 		printf("error: invalid degree %u\n", degree);
 		exit(-1);
 	}
+
+	logprintf(obj, "expecting poly E from %.2le to > %.2le\n",
+			params.final_norm, 2.0 * params.final_norm);
 
 	/* override with user-suplied params */
 

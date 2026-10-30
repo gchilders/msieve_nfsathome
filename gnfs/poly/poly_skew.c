@@ -244,22 +244,6 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 			logprintf(obj, "time limit set to %.2f CPU-hours\n",
 				stage1_data.deadline / 3600.0);
 
-		{ /* SB: tried L[1/3,c] fit; it is no better than this */
-			double e0 = 0.0625 * params->digits + 1.69;
-			if (degree > 4)
-				e0 = (params->digits >= 121) ?
-					(0.0635 * params->digits + 1.608) :
-					(0.0526 * params->digits + 3.23);
-			e0 = exp(-log(10) * e0); 
-#ifdef HAVE_CUDA
-			e0 *= 1.15;
-#endif
-			logprintf(obj, "expecting poly E from %.2le to > %.2le\n",
-				e0, 1.15 * e0);
-			/* seen exceptional polys with +40% but that's */
-			/* very rare. The fit is good for 88..232 digits */
-		}
- 
 		logprintf(obj, "searching leading coefficients from "
 				"%.0lf to %.0lf\n",
 				mpz_get_d(stage1_data.gmp_high_coeff_begin),
