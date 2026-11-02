@@ -240,6 +240,8 @@ typedef struct {
 	struct threadpool *stage1_threadpool;
 	struct threadpool *stage2_threadpool;
 	void * hw_data;
+
+	double min_specialq;  /* from 'min_specialq=', or 0 */
 } stage1_sieve_data_t;
 
 typedef struct {

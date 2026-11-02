@@ -31,8 +31,9 @@ enum {
 	GPU_TRANSFORM_P32_Q64_K64_D32,
 	GPU_BUCKET_PASS1_32,
 	GPU_BUCKET_PASS1_64,
-	GPU_BUCKET_PASS2_32,
-	GPU_BUCKET_PASS2_64,
+	GPU_BUCKET_PASS2,
+	GPU_BUCKET_RECOVER_32,
+	GPU_BUCKET_RECOVER_64,
 	GPU_TRANSPOSE_32,
 	GPU_COLLISION_UNSORT32_SMALL,
 	GPU_COLLISION_UNSORT32_LARGE,
@@ -53,8 +54,9 @@ static const char * gpu_kernel_names[] =
 	"transform_p32_q64_k64_d32",
 	"bucket_sort_pass1_32",
 	"bucket_sort_pass1_64",
-	"bucket_sort_pass2_32",
-	"bucket_sort_pass2_64",
+	"bucket_sort_pass2",
+	"bucket_recover_32",
+	"bucket_recover_64",
 	"transpose_32",
 	"collision_search_unsorted32_small",
 	"collision_search_unsorted32_large",
@@ -567,9 +569,11 @@ typedef struct {
 	CUdeviceptr gpu_key;
 	CUdeviceptr gpu_key_prefix;
 	CUdeviceptr gpu_data;
-	CUdeviceptr gpu_pass1_scratch;
 
 	size_t collision_scratch_alloc;
+	uint32 collision_list_size;
+	uint32 min_collision_list_size;
+	uint64 pass2_dropped;
 	CUdeviceptr gpu_collision_scratch;
 
 	CUdeviceptr gpu_found_array;
@@ -593,6 +597,21 @@ typedef struct {
 } device_data_t;
 
 /*------------------------------------------------------------------------*/
+/* the bucket sort scratch space holds the bucket offsets from
+   pass 1, their transpose, and then the list of pass 2
+   collisions, whose first entry holds the list size */
+
+static CUdeviceptr
+get_collision_list(device_thread_data_t *t,
+		uint32 qroot_batch_size,
+		uint32 num_subarrays,
+		uint32 bucket_bits)
+{
+	return t->gpu_collision_scratch + ((2 * sizeof(uint32) *
+			num_subarrays * qroot_batch_size) << bucket_bits);
+}
+
+/*------------------------------------------------------------------------*/
 static void
 check_found_array(task_data_t *task, 
 		uint32 threadid, 
@@ -600,6 +619,7 @@ check_found_array(task_data_t *task,
 {
 	uint32 i;
 	uint32 found_array_size;
+	uint32 num_lost;
 	stage1_sieve_data_t *d = task->d;
 	stage1_sieve_thread_data_t *t0 = d->threads + threadid;
 	device_thread_data_t *t = (device_thread_data_t *)t0->hw_thread_data;
@@ -616,12 +636,30 @@ check_found_array(task_data_t *task,
 	found_array_size = MIN(FOUND_ARRAY_SIZE - 1,
 				*(uint32 *)found_array);
 
-	if (found_array_size == 0)
+	num_lost = found_array[0].p1;
+	t->pass2_dropped += found_array[0].p2;
+	if (found_array_size == 0 && num_lost == 0 &&
+			found_array[0].p2 == 0)
 		return;
 
 	/* clear only the first element */
 	CUDA_TRY(cuMemsetD8Async(t->gpu_found_array, 0, 
 				sizeof(found_t), t->stream))
+
+	/* the bucket sort found more collisions than it had room
+	   for in one batch; the next batches get a larger list */
+
+	if (num_lost > 0) {
+		uint32 new_size = MIN(2 * num_lost, MAX_COLLISION_LIST_SIZE);
+
+		if (new_size > t->min_collision_list_size) {
+			logprintf(task->obj, "warning: %u collisions overflowed "
+					"a list of %u; enlarging to %u\n",
+					num_lost, t->collision_list_size,
+					new_size);
+			t->min_collision_list_size = new_size;
+		}
+	}
 
 	for (i = 0; i < found_array_size; i++) {
 		found_t *f = found_array + i + 1;
@@ -649,6 +687,24 @@ check_found_array(task_data_t *task,
 }
 
 #ifdef GPU_DEBUG  /*------------------------------------------------------*/
+
+static void
+check_bucket2(uint32 qroot_batch_size, 
+	uint32 num_subarrays,
+	uint32 bucket_bits, 
+	device_thread_data_t *t)
+{
+	uint32 num_collisions;
+	CUdeviceptr collision_list = get_collision_list(t,
+					qroot_batch_size, num_subarrays,
+					bucket_bits);
+
+	CUDA_TRY(cuMemcpyDtoH(&num_collisions, collision_list,
+			sizeof(uint32)))
+	printf("pass 2 collisions: %u%s\n", num_collisions,
+			(num_collisions >= t->collision_list_size) ?
+			" (list overflowed)" : "");
+}
 
 #endif  /*------------------------------------------------------*/
 
@@ -932,6 +988,9 @@ handle_bucket_pass1(
 	uint32 max_out_array_size,
 	uint32 num_subarrays,
 	uint32 bucket_bits,
+	uint32 prefix_bits,
+	uint32 loc_shift,
+	uint32 cache_keys,
 	gpu_launch_t * gpu_kernel,
 	uint32 target_blocks,
 	device_thread_data_t *t)
@@ -970,19 +1029,19 @@ handle_bucket_pass1(
 	/* format kernel args and launch */
 
 	args[0] = &t->gpu_key;
-	args[1] = &t->gpu_data;
-	args[2] = &t->gpu_key_prefix;
-	args[3] = &t->gpu_pass1_scratch;
-	args[4] = &t->gpu_collision_scratch;
-	args[5] = &t->gpu_array_size;
-	args[6] = &max_out_array_size;
-	args[7] = &bucket_bits;
+	args[1] = &t->gpu_key_prefix;
+	args[2] = &t->gpu_collision_scratch;
+	args[3] = &t->gpu_array_size;
+	args[4] = &max_out_array_size;
+	args[5] = &bucket_bits;
+	args[6] = &prefix_bits;
+	args[7] = &loc_shift;
 	args[8] = &qroot_batch_size;
 	args[9] = &arrays_per_block;
 
 	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
-		blocks_x, blocks_y, 1, threads_x, 1, 1, 
-		sizeof(uint32) << bucket_bits, t->stream, 
+		blocks_x, blocks_y, 1, threads_x, 1, 1,
+		sizeof(uint32) * ((1 << bucket_bits) + cache_keys), t->stream,
 		args, NULL))
 
 #ifdef GPU_DEBUG
@@ -1031,11 +1090,11 @@ handle_transpose(
 /*------------------------------------------------------------------------*/
 static void
 handle_bucket_pass2(
-	uint32 qroot_batch_start,
 	uint32 qroot_batch_size,
 	uint32 max_out_array_size,
 	uint32 num_subarrays,
 	uint32 bucket_bits,
+	uint32 prefix_bits,
 	gpu_launch_t * gpu_kernel,
 	uint32 target_blocks,
 	device_thread_data_t *t)
@@ -1049,9 +1108,9 @@ handle_bucket_pass2(
 	CUdeviceptr xpose_array = t->gpu_collision_scratch + 
 					sizeof(uint32) * num_buckets * 
 					num_subarrays * qroot_batch_size;
-	CUdeviceptr overflow_array = xpose_array + 
-					sizeof(uint32) * num_buckets * 
-					num_subarrays * qroot_batch_size;
+	CUdeviceptr collision_list = get_collision_list(t,
+					qroot_batch_size, num_subarrays,
+					bucket_bits);
 
 	blocks_x = num_buckets;
 	blocks_y = 1;
@@ -1079,21 +1138,21 @@ handle_bucket_pass2(
 		}
 	}
 
+	CUDA_TRY(cuMemsetD32Async(collision_list, 0, 1, t->stream))
+
 	/* format kernel args and launch */
 
-	args[0] = &t->gpu_key;
-	args[1] = &t->gpu_data;
-	args[2] = &t->gpu_key_prefix;
-	args[3] = &t->gpu_pass1_scratch;
-	args[4] = &xpose_array;
-	args[5] = &overflow_array;
-	args[6] = &max_out_array_size;
-	args[7] = &num_subarrays;
-	args[8] = &bucket_bits;
+	args[0] = &t->gpu_key_prefix;
+	args[1] = &xpose_array;
+	args[2] = &collision_list;
+	args[3] = &t->collision_list_size;
+	args[4] = &t->gpu_found_array;
+	args[5] = &max_out_array_size;
+	args[6] = &num_subarrays;
+	args[7] = &bucket_bits;
+	args[8] = &prefix_bits;
 	args[9] = &qroot_batch_size;
 	args[10] = &arrays_per_block;
-	args[11] = &qroot_batch_start;
-	args[12] = &t->gpu_found_array;
 
 	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
 		blocks_x, blocks_y, 1, threads_x, 1, 1, 
@@ -1108,6 +1167,207 @@ handle_bucket_pass2(
 
 /*------------------------------------------------------------------------*/
 static void
+handle_bucket_recover(
+	uint32 qroot_batch_start,
+	uint32 qroot_batch_size,
+	uint32 max_out_array_size,
+	uint32 num_subarrays,
+	uint32 bucket_bits,
+	uint32 prefix_bits,
+	uint32 loc_shift,
+	gpu_launch_t * gpu_kernel,
+	uint32 target_blocks,
+	device_thread_data_t *t)
+{
+	void *args[GPU_MAX_KERNEL_ARGS];
+	uint32 threads_x = TRANSFORM_NUM_THREADS; 
+	CUdeviceptr collision_list = get_collision_list(t,
+					qroot_batch_size, num_subarrays,
+					bucket_bits);
+
+	/* the number of collisions is only known on the GPU, 
+	   so launch enough blocks to fill the card and have 
+	   each block loop over its share of collisions. Blocks
+	   with nothing to do exit immediately */
+
+	args[0] = &t->gpu_key;
+	args[1] = &t->gpu_data;
+	args[2] = &t->gpu_collision_scratch; /* pass 1 bucket offsets */
+	args[3] = &collision_list;
+	args[4] = &t->collision_list_size;
+	args[5] = &max_out_array_size;
+	args[6] = &num_subarrays;
+	args[7] = &bucket_bits;
+	args[8] = &prefix_bits;
+	args[9] = &loc_shift;
+	args[10] = &qroot_batch_start;
+	args[11] = &t->gpu_found_array;
+
+	CUDA_TRY(cuLaunchKernel(gpu_kernel->kernel_func,
+		target_blocks, 1, 1, threads_x, 1, 1, 
+		0, t->stream, args, NULL))
+
+#ifdef GPU_DEBUG
+	printf("bucket_recover: blocks %u\n", target_blocks);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+/* how the collision search handles key arrays of a given
+   maximum size; computed in one place, so that sizing the
+   batches and running them cannot disagree */
+
+typedef struct {
+	gpu_launch_t *search_kernel;   /* direct hash search, or NULL */
+	gpu_launch_t *pass1_kernel;    /* bucket sort, or NULL */
+	gpu_launch_t *recover_kernel;
+	uint32 bucket_bits;
+	uint32 num_subarrays;
+	uint32 max_subarray_size;
+	uint32 prefix_bits;
+	uint32 loc_shift;
+} collision_plan_t;
+
+static void
+plan_collision_search(uint32 max_out_array_size,
+		uint32 key_bits,
+		device_data_t *dd,
+		device_thread_data_t *t,
+		collision_plan_t *plan)
+{
+	uint32 num_buckets;
+	uint32 subarray_size;
+	uint32 num_subarrays;
+	uint32 max_subarray_size;
+	uint32 prefix_bits;
+	uint32 loc_shift = 0;
+	uint32 bucket_bits = 5;
+
+	memset(plan, 0, sizeof(collision_plan_t));
+
+	/* choose the collision search. Measurements on a 
+	   Quadro P1000 (sm_61) found:
+
+	   - for keys of up to 32 bits, the direct hash search
+	     beats the bucket sort for arrays of at least 7000 
+	     keys (no larger 32-bit arrays were available)
+
+	   - pass 2 of the bucket sort loses collisions abruptly
+	     once a bucket holds too many keys, because its fixed
+	     size overflow list fills up. With 15-bit stage 1 
+	     tables and a 1000-entry list there were no losses 
+	     at 5300 keys per bucket and heavy losses at 8700 
+	     (a simple model puts the limit near 6400). Fewer 
+	     buckets are otherwise faster, so use the fewest 
+	     buckets that stay below MAX_BUCKET_KEYS; pass 2 
+	     reports any entries it drops */
+
+	if (key_bits <= 32) {
+		if (max_out_array_size < 8192) {
+			plan->search_kernel = t->launch +
+					GPU_COLLISION_UNSORT32_SMALL;
+			return;
+		}
+		else if (dd->gpu_info->compute_version_major >= 7 &&
+			max_out_array_size < 30000) {
+			plan->search_kernel = t->launch +
+					GPU_COLLISION_UNSORT32_LARGE;
+			return;
+		}
+		plan->pass1_kernel = t->launch + GPU_BUCKET_PASS1_32;
+		plan->recover_kernel = t->launch + GPU_BUCKET_RECOVER_32;
+	}
+	else {
+		plan->pass1_kernel = t->launch + GPU_BUCKET_PASS1_64;
+		plan->recover_kernel = t->launch + GPU_BUCKET_RECOVER_64;
+	}
+
+	while (bucket_bits < MAX_BUCKET_BITS &&
+			(max_out_array_size >> bucket_bits) >
+			MAX_BUCKET_KEYS) {
+		bucket_bits++;
+	}
+	num_buckets = 1 << bucket_bits;
+
+	/* pass 1 sorts each subarray in shared memory, so 
+	   subarrays can be no larger than PASS1_CACHE_KEYS.
+	   Pass 2 runs fastest when each bucket of a subarray 
+	   averages about 32 keys, and runs much slower when 
+	   subarrays are smaller than that */
+
+	subarray_size = MIN(32 * num_buckets, PASS1_CACHE_KEYS);
+	num_subarrays = (max_out_array_size + subarray_size - 1) / 
+				subarray_size;
+	num_subarrays = MIN(num_subarrays, MAX_SUBARRAYS);
+
+	/* pass 1 stores a prefix of each key above the bucket
+	   bits, and uses the rest of the word for the location
+	   of the key in its subarray, shifted right by loc_shift.
+	   Choose a single loc_shift for the whole batch, so that
+	   the location of any key in the largest possible
+	   subarray fits; pass 1 and the recovery of collisions
+	   then cannot disagree about it */
+
+	prefix_bits = MIN(28, key_bits - bucket_bits);
+	max_subarray_size = (max_out_array_size + num_subarrays - 1) / 
+				num_subarrays;
+	while ((max_subarray_size - 1) >> loc_shift >=
+			(uint32)1 << (32 - prefix_bits)) {
+		loc_shift++;
+	}
+
+	plan->bucket_bits = bucket_bits;
+	plan->num_subarrays = num_subarrays;
+	plan->max_subarray_size = max_subarray_size;
+	plan->prefix_bits = prefix_bits;
+	plan->loc_shift = loc_shift;
+}
+
+/*------------------------------------------------------------------------*/
+static uint32
+get_collision_list_size(device_thread_data_t *t,
+		collision_plan_t *plan,
+		uint32 max_out_array_size,
+		uint32 num_arrays)
+{
+	double expected;
+
+	/* size the list of pass 2 collisions. For random keys,
+	   the expected number of pairs of matching prefixes in a
+	   key array of size n is n^2/2 divided by 2^(bucket_bits +
+	   prefix_bits). Real key arrays have many more than that
+	   (up to 70x more in experiments), so leave a lot of room;
+	   if the list ever overflows, check_found_array enlarges
+	   the minimum size used here */
+
+	expected = ldexp((double)max_out_array_size * 
+			max_out_array_size / 2, 
+			-(int32)(plan->bucket_bits + plan->prefix_bits));
+	expected = MIN(256 * expected * num_arrays,
+			MAX_COLLISION_LIST_SIZE);
+	return MAX(t->min_collision_list_size, (uint32)expected);
+}
+
+/*------------------------------------------------------------------------*/
+/* the scratch space for the bucket sort holds the offsets
+   of each bucket in each subarray, their transpose, and
+   the list of pass 2 collisions */
+
+static size_t
+get_bucket_scratch_size(collision_plan_t *plan,
+		uint32 num_arrays,
+		uint32 collision_list_size)
+{
+	if (plan->pass1_kernel == NULL)
+		return 0;
+
+	return 2 * sizeof(uint32) * num_arrays *
+		((size_t)plan->num_subarrays << plan->bucket_bits) +
+		sizeof(collision_t) * collision_list_size;
+}
+
+/*------------------------------------------------------------------------*/
+static void
 handle_final(
 	uint32 qroot_batch_start,
 	uint32 qroot_batch_size,
@@ -1118,64 +1378,30 @@ handle_final(
 	device_thread_data_t *t)
 {
 	float elapsed_ms;
-	uint32 bucket_bits = 0;
-	uint32 kernel;
+	collision_plan_t plan;
+	uint32 bucket_bits;
+	uint32 num_subarrays;
+	uint32 max_subarray_size;
+	uint32 prefix_bits;
+	uint32 loc_shift;
 
-	if (key_bits <= 32) {
-		kernel = GPU_BUCKET_PASS1_32;
-		if (max_out_array_size < 4000) {
-			kernel = GPU_COLLISION_UNSORT32_SMALL;
-		}
-		else if (dd->gpu_info->compute_version_major >= 7 &&
-			max_out_array_size < 30000) {
-			kernel = GPU_COLLISION_UNSORT32_LARGE;
-		}
-		else {
-			if (max_out_array_size < 15000)
-				bucket_bits = 4;
-			else if (max_out_array_size < 40000)
-				bucket_bits = 5;
-			else if (max_out_array_size < 100000)
-				bucket_bits = 6;
-			else if (max_out_array_size < 250000)
-				bucket_bits = 7;
-			else if (max_out_array_size < 550000)
-				bucket_bits = 8;
-			else 
-				bucket_bits = 9;
-		}
-	}
-	else {
-		kernel = GPU_BUCKET_PASS1_64;
-		if (max_out_array_size < 15000)
-			bucket_bits = 4;
-		else if (max_out_array_size < 40000)
-			bucket_bits = 5;
-		else if (max_out_array_size < 100000)
-			bucket_bits = 6;
-		else if (max_out_array_size < 250000)
-			bucket_bits = 7;
-		else if (max_out_array_size < 550000)
-			bucket_bits = 8;
-		else 
-			bucket_bits = 9;
-	}
+	plan_collision_search(max_out_array_size, key_bits, dd, t, &plan);
+	bucket_bits = plan.bucket_bits;
+	num_subarrays = plan.num_subarrays;
+	max_subarray_size = plan.max_subarray_size;
+	prefix_bits = plan.prefix_bits;
+	loc_shift = plan.loc_shift;
 
-	if (bucket_bits) {
-		uint32 num_buckets = 1 << bucket_bits;
-		uint32 subarray_size = 32 * num_buckets;
-		uint32 num_subarrays = (max_out_array_size + 
-					subarray_size - 1) / subarray_size;
-
-		num_subarrays = MIN(num_subarrays, 254); /* limit in GPU code */
+	if (plan.pass1_kernel != NULL) {
 
 		/* allocate scratch space if necessary */
 
-		size_t xpose_size = sizeof(uint32) * num_subarrays * 
-					num_buckets * qroot_batch_size * 2;
-		size_t pass2_overflow_size = sizeof(uint32) * OVERFLOW_LIST_SIZE * 
-					num_buckets * qroot_batch_size;
-		size_t scratch_size = xpose_size + pass2_overflow_size;
+		size_t scratch_size;
+
+		t->collision_list_size = get_collision_list_size(t, &plan,
+					max_out_array_size, qroot_batch_size);
+		scratch_size = get_bucket_scratch_size(&plan, 
+					qroot_batch_size, t->collision_list_size);
 
 		if (t->collision_scratch_alloc < scratch_size) {
 			t->collision_scratch_alloc = scratch_size * 11 / 10;
@@ -1187,11 +1413,14 @@ handle_final(
 #ifdef GPU_DEBUG
 		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
 #endif
-		handle_bucket_pass1(qroot_batch_size, 
-				max_out_array_size, 
+
+		handle_bucket_pass1(qroot_batch_size,
+				max_out_array_size,
 				num_subarrays,
-				bucket_bits, 
-				t->launch + kernel, 
+				bucket_bits,
+				prefix_bits, loc_shift,
+				max_subarray_size,
+				plan.pass1_kernel,
 				target_blocks, t);
 
 #ifdef GPU_DEBUG
@@ -1218,14 +1447,12 @@ handle_final(
 		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
 #endif
 
-		handle_bucket_pass2(qroot_batch_start, 
-				qroot_batch_size, 
-				max_out_array_size, 
+		handle_bucket_pass2(qroot_batch_size,
+				max_out_array_size,
 				num_subarrays,
-				bucket_bits, 
-				t->launch + ((kernel == GPU_BUCKET_PASS1_32) ?
-					GPU_BUCKET_PASS2_32 : 
-					GPU_BUCKET_PASS2_64),
+				bucket_bits,
+				prefix_bits,
+				t->launch + GPU_BUCKET_PASS2,
 				target_blocks, t);
 
 #ifdef GPU_DEBUG
@@ -1234,8 +1461,26 @@ handle_final(
 		CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
 				t->debug_start_event, t->debug_end_event))
 		printf("bucket2 %.3f ms\n", elapsed_ms);
-//		check_bucket2(qroot_batch_size, num_subarrays,
-//				bucket_bits, t);
+		check_bucket2(qroot_batch_size, num_subarrays,
+				bucket_bits, t);
+		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
+#endif
+
+		handle_bucket_recover(qroot_batch_start,
+				qroot_batch_size,
+				max_out_array_size,
+				num_subarrays,
+				bucket_bits,
+				prefix_bits, loc_shift,
+				plan.recover_kernel,
+				target_blocks, t);
+
+#ifdef GPU_DEBUG
+		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
+		CUDA_TRY(cuEventSynchronize(t->debug_end_event))
+		CUDA_TRY(cuEventElapsedTime(&elapsed_ms,
+				t->debug_start_event, t->debug_end_event))
+		printf("recover %.3f ms\n", elapsed_ms);
 #endif
 	}
 	else {
@@ -1243,8 +1488,8 @@ handle_final(
 		CUDA_TRY(cuEventRecord(t->debug_start_event, t->stream))
 #endif
 		handle_collision_search(qroot_batch_start,
-				qroot_batch_size, max_out_array_size, 
-				t->launch + kernel, target_blocks, t);
+				qroot_batch_size, max_out_array_size,
+				plan.search_kernel, target_blocks, t);
 
 #ifdef GPU_DEBUG
 		CUDA_TRY(cuEventRecord(t->debug_end_event, t->stream))
@@ -1465,6 +1710,7 @@ gpu_thread_data_init(void *data, int threadid)
 			FOUND_ARRAY_SIZE);
 
 	CUDA_TRY(cuMemsetD8(t->gpu_found_array, 0, sizeof(found_t)))
+	t->min_collision_list_size = MIN_COLLISION_LIST_SIZE;
 
 	/* set up root generation arrays */
 
@@ -1588,6 +1834,7 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	uint32 q_search_array_size;
 	uint32 sort_key_bits;
 	size_t collision_bytes;
+	collision_plan_t plan;
 	uint64 sieve_size;
 
 	stage1_sieve_data_t *d = task->d;
@@ -1612,7 +1859,12 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	   in the dataset is the square of the largest p, 
 	   and the sieve starts at -sieve_size / 2 */
 
-	sieve_size = (uint64)p_max * p_max & (uint64)(~1);
+	/* round up to an even number; rounding down would make
+	   sieve_size smaller than p_max^2 when the latter is odd,
+	   so that a p equal to p_max would have no room in the
+	   sieve (the GPU code then loops forever) */
+
+	sieve_size = ((uint64)p_max * p_max + 1) & (uint64)(~1);
 
 	/* build all the arithmetic progressions */
 
@@ -1669,21 +1921,31 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 
 	/* we have enough information to decide on the size
 	   of a single batch. The initial problem setup needs
-	   either a 32-bit key/16-bit p or 64-bit key / 32-bit p;
-	   the collision search works on a 32-bit prefix of each
-	   key and needs an amount of scratch space that depends
-	   on whether we process key arrays directly or use a 
-	   bucket sort. Assume the scratch space is 1/4 of the
-	   working set allocated for the current thread */
+	   either a 32-bit key/16-bit p or 64-bit key / 32-bit p,
+	   and the collision search works on a 32-bit prefix of 
+	   each key. The bucket sort also needs scratch space that
+	   grows with the number of key arrays, plus a list of
+	   collisions; use the largest batch that fits */
 
 	collision_bytes = (sort_key_bits <= 32) ? 
 			(sizeof(uint32) + sizeof(uint16) +
-			 sizeof(uint32) + sizeof(uint16)) :
+			 sizeof(uint32)) :
 			(sizeof(uint64) + sizeof(uint32) +
-			 sizeof(uint32) + sizeof(uint16));
+			 sizeof(uint32));
 
-	q_batch_size = (3 * dd->max_collision_workspace / 4) / 
+	plan_collision_search(q_search_array_size, sort_key_bits, 
+				dd, t, &plan);
+	q_batch_size = dd->max_collision_workspace / 
 			(collision_bytes * q_search_array_size);
+	while (q_batch_size > 1 &&
+		(size_t)q_batch_size * q_search_array_size * 
+			collision_bytes +
+		get_bucket_scratch_size(&plan, q_batch_size,
+			get_collision_list_size(t, &plan, 
+				q_search_array_size, q_batch_size)) >
+		dd->max_collision_workspace) {
+		q_batch_size -= MAX(1, q_batch_size / 256);
+	}
 	
 	/* set up the collision arrays */
 
@@ -1702,9 +1964,6 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 			sizeof(uint32) : sizeof(uint64));
 	t->gpu_data = t->gpu_key_prefix + q_batch_size * 
 			q_search_array_size * sizeof(uint32);
-	t->gpu_pass1_scratch = t->gpu_data + q_batch_size * 
-			q_search_array_size * ((sort_key_bits <= 32) ? 
-			sizeof(uint16) : sizeof(uint32));
 
 	if (t->num_gpu_arrays_alloc < q_batch_size) {
 		t->num_gpu_arrays_alloc = 3 * q_batch_size / 2;
@@ -1766,5 +2025,12 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	}
 
 	t0->cumulative_elapsed += elapsed;
+
+	if (t->pass2_dropped > 0) {
+		logprintf(task->obj, "warning: bucket sort pass 2 dropped "
+				"%" PRIu64 " entries; some collisions were missed\n",
+				t->pass2_dropped);
+		t->pass2_dropped = 0;
+	}
 }
 

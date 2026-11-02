@@ -102,6 +102,9 @@ void print_usage(char *progname) {
 	         "   -d <min>  deadline: if still sieving after <min>\n"
 		 "             minutes, shut down gracefully (default off)\n"
 		 "   -r <num>  stop sieving after finding <num> relations\n"
+		 "   -R <x,y>  use hex random seeds x,y instead of choosing\n"
+		 "             them randomly (the log of each run lists\n"
+		 "             the seeds it used)\n"
 		 "   -p        run at idle priority\n"
 	         "   -v        verbose: write log information to screen\n"
 		 "             as well as to logfile\n"
@@ -312,6 +315,7 @@ int main(int argc, char **argv) {
 
 	char buf[500];
 	uint32 seed1, seed2;
+	uint32 user_seeds = 0;
 	char *savefile_name = NULL;
 	char *logfile_name = NULL;
 	char *infile_name = "worktodo.ini";
@@ -500,6 +504,19 @@ int main(int argc, char **argv) {
 				}
 				break;
 					
+			case 'R':
+				if (i + 1 < argc && isxdigit(argv[i+1][0]) &&
+						sscanf(argv[i+1], "%x,%x",
+							&seed1, &seed2) == 2) {
+					user_seeds = 1;
+					i += 2;
+				}
+				else {
+					print_usage(argv[0]);
+					return -1;
+				}
+				break;
+
 			case 't':
 				if (i + 1 < argc && isdigit(argv[i+1][0])) {
 					num_threads = atol(argv[i+1]);
@@ -549,7 +566,8 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	get_random_seeds(&seed1, &seed2);
+	if (!user_seeds)
+		get_random_seeds(&seed1, &seed2);
 
 	if (deadline) {
 #if defined(WIN32) || defined(_WIN64)

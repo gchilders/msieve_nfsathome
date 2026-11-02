@@ -328,6 +328,10 @@ are usable by the library:
    min_coeff=X     minimum leading coefficient to search in stage 1
    max_coeff=X     maximum leading coefficient to search in stage 1
    stage1_norm=X   the maximum norm value for -np1
+   min_specialq=X  only use special-q of at least X in stage 1; the
+                   range of the other factors of the leading rational
+                   coefficient shrinks to compensate, so that stage 1
+                   works on more but smaller collision problems
    stage2_norm=X   the maximum norm value for -nps and -npr
    min_evalue=X    the minimum E-value score of saved polyomials
    poly_deadline=X stop searching after X seconds (0 means search forever)

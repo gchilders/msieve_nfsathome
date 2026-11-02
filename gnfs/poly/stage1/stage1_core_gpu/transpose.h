@@ -85,6 +85,11 @@ __device__ void TransposeOneBlock(
 		}
 		block_out[c * rows + r] = cache[c][r];
 	}
+
+	// prevent shared memory from being corrupted if this function
+	// is called in a loop
+
+	__syncthreads();
 }
 
 template<typename T, uint32 THREADS_PER_BLOCK>

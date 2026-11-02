@@ -485,6 +485,19 @@ stage1_sieve_data_init(stage1_sieve_data_t *d,
 	d->obj = obj;
 	d->poly = poly;
 
+	/* stage 1 can optionally be restricted to large special-q */
+
+	d->min_specialq = 0;
+	if (obj->nfs_args != NULL) {
+		const char *tmp = strstr(obj->nfs_args, "min_specialq=");
+
+		if (tmp != NULL) {
+			d->min_specialq = strtod(tmp + 13, NULL);
+			logprintf(obj, "minimum special-q: %.3e\n", 
+					d->min_specialq);
+		}
+	}
+
 	/* account for multiple threads; we allocate a thread pool
 	   with a number of threads requested, where each thread
 	   deals with a single leading coefficient. We also allocate
@@ -597,12 +610,21 @@ search_coeff_core(task_data_t * task, uint32 threadid)
 	p_max = MIN(MAX_P, sqrt(c->p_size_max));
 	p_max = MIN(p_max, P_SCALE * P_SCALE *
 			sqrt(0.5 * c->m0 / c->coeff_max));
+	/* if special-q must be at least min_specialq, then 
+	   P = p1*p2*q staying below p_size_max means that p can 
+	   be no larger than sqrt(p_size_max / min_specialq). The
+	   collision search then works on more, smaller arrays */
+
+	if (d->min_specialq > 1) {
+		p_max = MIN(p_max, sqrt(c->p_size_max / d->min_specialq));
+		p_max = MAX(p_max, 1);
+	}
 	p_min = MAX(1, p_max / P_SCALE);
 
 	special_q_max = MIN(MAX_SPECIAL_Q, 
 			    c->p_size_max / p_min / p_min);
 	special_q_max = MAX(special_q_max, 1);
-	special_q_min = 1;
+	special_q_min = MAX(1, MIN(d->min_specialq, special_q_max));
 
 	/* set up the special q factory; special-q may have 
 	   arbitrary factors, but many small factors are 
@@ -638,11 +660,10 @@ search_coeff_core(task_data_t * task, uint32 threadid)
 				/ 3e10);
 
 	if (num_pieces > 51) { /* randomize the special_q range */
-		uint32 piece_length = (special_q_max - special_q_min)
+		uint64 piece_length = (special_q_max - special_q_min)
 				/ num_pieces;
 		uint32 piece = get_rand(&obj->seed1, &obj->seed2)
 				% num_pieces;
-        piece = 100;
 		special_q_min2 = special_q_min + piece * piece_length;
 		special_q_max2 = special_q_min2 + piece_length;
 	}

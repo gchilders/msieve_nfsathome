@@ -1222,7 +1222,12 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 	   in the dataset is the square of the largest p, 
 	   and the sieve starts at -sieve_size / 2 */
 
-	sieve_size = (uint64)p_max * p_max & (uint64)(~1);
+	/* round up to an even number; rounding down would make
+	   sieve_size smaller than p_max^2 when the latter is odd,
+	   so that a p equal to p_max would have no room in the
+	   sieve (the GPU code then loops forever) */
+
+	sieve_size = ((uint64)p_max * p_max + 1) & (uint64)(~1);
 	td->p_array.sieve_size = sieve_size;
 
 	/* find the size of keys for collision search */
