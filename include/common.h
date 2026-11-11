@@ -364,22 +364,6 @@ double minimize(double p[MAX_VARS], uint32 ndim,
 			double ftol, uint32 max_iter,
 			objective_func callback, void *extra);
 
-double minimize_global(double p[MAX_VARS], uint32 ndim,
-                        double limits[MAX_VARS][2],
-			double tol, uint32 iter_limit,
-			objective_func callback, 
-			void *extra);
-
-typedef double (*objective_func_grad)(double v[MAX_VARS], 
-					double grad[MAX_VARS],
-					void *extra);
-
-double minimize_grad(double p[MAX_VARS], uint32 ndim, 
-			double ftol, uint32 max_iter,
-			objective_func callback, 
-			objective_func_grad callback_grad,
-			void *extra);
-
 typedef double (*objective_func_hess)(double v[MAX_VARS], 
 					double grad[MAX_VARS],
 					double hess[MAX_VARS][MAX_VARS],
