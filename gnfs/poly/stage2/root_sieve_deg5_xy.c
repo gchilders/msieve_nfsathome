@@ -18,13 +18,24 @@ $Id$
 uint64
 find_lattice_size_y(double line_length)
 {
+	/* the work is proportional to the number of y blocks,
+	   line_length / lattice size, so the lattice has to keep
+	   growing with the line. Each prime power in it must be
+	   at most MAX_DIM (16), and the primes must be the
+	   smallest ones with no gaps, which caps the lattice at
+	   2^4*3^2*5*7*11*13 */
+
 	if (line_length < 1e3)
 		return 1;
 	else if (line_length < 1e4)
 		return (uint64)2*2*3*5;
 	else if (line_length < 1e5)
 		return (uint64)2*2*2*3*3*5;
-	return (uint64)2*2*2*3*3*5*7;
+	else if (line_length < 1e7)
+		return (uint64)2*2*2*3*3*5*7;
+	else if (line_length < 1e8)
+		return (uint64)2*2*2*2*3*3*5*7*11;
+	return (uint64)2*2*2*2*3*3*5*7*11*13;
 }
 
 /*-------------------------------------------------------------------------*/

@@ -447,8 +447,8 @@ do_sieving_powers(xydata_t *curr_xydata)
 				}
 			}
 
-			curr_prog->start = mp_modsub_1(start, 
-						curr_prog->stride_z, p);
+			curr_prog->start = mp_modsub_1(start,
+						curr_prog->stride_z, power);
 		}
 	}
 }
