@@ -1610,7 +1610,8 @@ handle_special_q_batch(task_data_t *task, uint32 threadid,
 
 		qroot_batch_start += curr_batch_size;
 
-		if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
+		if ((obj->flags & MSIEVE_FLAG_STOP_SIEVING) ||
+		    task->d->deadline_hit)
 			break;
 	}
 
@@ -1621,7 +1622,8 @@ handle_special_q_batch(task_data_t *task, uint32 threadid,
 	CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
 			t->start_event, t->end_event))
 	printf("full batch %.3f ms\n", elapsed_ms);
-	return (obj->flags & MSIEVE_FLAG_STOP_SIEVING);
+	return (obj->flags & MSIEVE_FLAG_STOP_SIEVING) || 
+		task->d->deadline_hit;
 }
 
 /*------------------------------------------------------------------------*/
@@ -1848,7 +1850,10 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	void *q_fb = t0->sieve_q_fb;
 	p_soa_array_t *p_array = t->p_array;
 	specialq_array_t *sq = t->q_array;
-	double cpu_start_time = get_cpu_time();
+	double cpu_start_time = get_thread_cpu_time();
+	double last_cpu = cpu_start_time;
+	double last_gpu = 0;
+	double curr_cpu;
 	double elapsed = 0;
 
 	t->gpu_elapsed = 0;
@@ -1878,8 +1883,10 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	num_p = p_array->soa16.num_p + p_array->soa32.num_p;
 	num_p_roots = p_array->soa16.num_roots + 
 			p_array->soa32.num_roots;
-	if (num_p_roots == 0)
+	if (num_p_roots == 0) {
+		stage1_add_elapsed(d, get_thread_cpu_time() - cpu_start_time);
 		return;
+	}
 
 	/* copy to GPU once */
 
@@ -1981,7 +1988,7 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	sieve_fb_reset(q_fb, special_q_min, 
 			special_q_max, degree, MAX_ROOTS);
 
-	while (!quit && !all_q_done) {
+	while (!quit && !all_q_done && !d->deadline_hit) {
 
 		specialq_array_reset(sq);
 
@@ -2019,10 +2026,26 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 						sort_key_bits);
 		}
 
-		elapsed = get_cpu_time() - cpu_start_time + t->gpu_elapsed;
+		/* add this batch's CPU and GPU time to the shared 
+		   total, which stops all threads once it passes 
+		   the search deadline */
+
+		curr_cpu = get_thread_cpu_time();
+		elapsed = curr_cpu - cpu_start_time + t->gpu_elapsed;
+		quit |= stage1_add_elapsed(d, curr_cpu - last_cpu + 
+					t->gpu_elapsed - last_gpu);
+		last_cpu = curr_cpu;
+		last_gpu = t->gpu_elapsed;
+
 		if (elapsed > task->coeff_deadline)
 			quit = 1;
 	}
+
+	/* account for time since the last batch, if the loop
+	   ended early */
+
+	curr_cpu = get_thread_cpu_time();
+	stage1_add_elapsed(d, curr_cpu - last_cpu + t->gpu_elapsed - last_gpu);
 
 	t0->cumulative_elapsed += elapsed;
 

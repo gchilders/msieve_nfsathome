@@ -14,6 +14,10 @@ $Id$
 
 #include <util.h>
 
+#if !defined(WIN32) && !defined(_WIN64)
+#include <time.h>
+#endif
+
 /*---------------------------------------------------------------------*/
 void *
 aligned_malloc(size_t len, uint32 align) {
@@ -107,6 +111,24 @@ get_cpu_time(void) {
 
 	return ((uint64)r_usage.ru_utime.tv_sec * 1000000 +
 	               r_usage.ru_utime.tv_usec) / 1000000.0;
+#endif
+}
+
+/*------------------------------------------------------------------*/
+double
+get_thread_cpu_time(void) {
+
+#if defined(WIN32) || defined(_WIN64)
+	/* already per-thread */
+	return get_cpu_time();
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+		return ts.tv_sec + ts.tv_nsec / 1e9;
+	return get_cpu_time();
+#else
+	return get_cpu_time();
 #endif
 }
 

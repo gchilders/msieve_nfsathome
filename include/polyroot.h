@@ -29,6 +29,12 @@ extern "C" {
 
 uint32 find_poly_roots(dd_t *poly, uint32 degree, dd_complex_t *roots);
 
+/* the same in double precision, without polishing the roots;
+   returns nonzero on failure */
+
+uint32 find_poly_roots_d(double *poly, uint32 degree,
+			double *re, double *im);
+
 #ifdef __cplusplus
 }
 #endif

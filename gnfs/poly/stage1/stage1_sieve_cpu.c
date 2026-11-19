@@ -1207,7 +1207,9 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 	uint32 num_p_roots;
 	uint32 sort_key_bits;
 	uint64 sieve_size;
-	double cpu_start_time = get_cpu_time();
+	double cpu_start_time = get_thread_cpu_time();
+	double last_time = cpu_start_time;
+	double curr_time;
 
 	msieve_obj * obj = task->obj;
 	stage1_sieve_data_t *d = task->d;
@@ -1332,15 +1334,28 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 				special_q_nontrivial(task, threadid, 
 						inv_array, sort_key_bits);
 
-				/* check for interrupt, check less often 
-				   for timeout */
+				/* check for interrupt or for another
+				   thread reaching the search deadline; 
+				   check less often for timeout, and
+				   add to the shared elapsed time then */
 
 				if ((obj->flags & MSIEVE_FLAG_STOP_SIEVING) ||
-				    (task->coeff_deadline && 
-				     (num_q_roots+1) % 1000 == 0 && 
-				      (get_cpu_time() - cpu_start_time) > 
-						task->coeff_deadline)) {
+				    d->deadline_hit)
 					goto finished;
+
+				if ((num_q_roots + 1) % 1000 == 0) {
+					uint32 quit;
+
+					curr_time = get_thread_cpu_time();
+					quit = stage1_add_elapsed(d,
+							curr_time - last_time);
+					last_time = curr_time;
+
+					if (quit || (task->coeff_deadline &&
+					    curr_time - cpu_start_time >
+						task->coeff_deadline)) {
+						goto finished;
+					}
 				}
 			}
 		}
@@ -1348,5 +1363,7 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 
 finished:
 	logprintf(obj, "searched %u special-q\n", num_q_roots);
-	t->cumulative_elapsed += get_cpu_time() - cpu_start_time;
+	curr_time = get_thread_cpu_time();
+	stage1_add_elapsed(d, curr_time - last_time);
+	t->cumulative_elapsed += curr_time - cpu_start_time;
 }

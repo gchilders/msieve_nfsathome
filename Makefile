@@ -172,6 +172,7 @@ COMMON_SRCS = \
 	common/expr_eval.c \
 	common/hashtable.c \
 	common/integrate.c \
+	common/lstsqr.c \
 	common/minimize.c \
 	common/mp.c \
 	common/polyroot.c \
@@ -253,7 +254,8 @@ NFS_SRCS = \
 	gnfs/poly/stage1/stage1.c \
 	gnfs/poly/stage1/stage1_roots.c \
 	gnfs/poly/stage2/optimize.c \
-	gnfs/poly/stage2/optimize_deg6.c \
+	gnfs/poly/stage2/optimize_cvp.c \
+	gnfs/poly/stage2/optimize_joint.c \
 	gnfs/poly/stage2/root_sieve.c \
 	gnfs/poly/stage2/root_sieve_deg45_x.c \
 	gnfs/poly/stage2/root_sieve_deg5_xy.c \

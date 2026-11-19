@@ -447,6 +447,333 @@ static int find_one_root(complex_t *root, jt_t *w) {
 }
 
 /*-----------------------------------------------------------------------*/
+/* closed-form roots for degree 2 to 4. Everything is done in complex
+   arithmetic, which avoids case analysis on the signs of discriminants
+   and also covers complex coefficients. Each formula is arranged to 
+   avoid cancellation where that is easy, and the roots are then 
+   refined together by a few iterations of Aberth's method. If any 
+   root still has a large backward error, Jenkins-Traub is used */
+
+static complex_t complex_sqrt(complex_t z) {
+
+	/* principal square root */
+
+	double r = cmod(z);
+	double t;
+
+	if (r == 0.0)
+		return czero;
+
+	if (z.r >= 0) {
+		t = sqrt(0.5 * (r + z.r));
+		return complex(t, 0.5 * z.i / t);
+	}
+	else {
+		t = sqrt(0.5 * (r - z.r));
+		return complex(0.5 * fabs(z.i) / t, (z.i < 0) ? -t : t);
+	}
+}
+
+static complex_t complex_cbrt(complex_t z) {
+
+	/* principal cube root */
+
+	double r = cmod(z);
+	double a;
+
+	if (r == 0.0)
+		return czero;
+
+	r = cbrt(r);
+	a = atan2(z.i, z.r) / 3;
+	return complex(r * cos(a), r * sin(a));
+}
+
+static complex_t csub(complex_t x, complex_t y) {
+	return complex(x.r - y.r, x.i - y.i);
+}
+
+static void solve_quadratic(complex_t a, complex_t b, complex_t c,
+				complex_t roots[2]) {
+
+	/* roots of a*x^2 + b*x + c, a != 0 */
+
+	complex_t s = complex_sqrt(csub(cmul(b, b), cscale(4.0, cmul(a, c))));
+	complex_t q;
+
+	/* q = -(b + s)/2 with the sign of s that 
+	   makes |q| largest */
+
+	if (b.r * s.r + b.i * s.i < 0)
+		s = cneg(s);
+	q = cscale(-0.5, cadd(b, s));
+
+	if (q.r == 0.0 && q.i == 0.0) {
+		/* then b = 0 and c = 0 */
+		roots[0] = roots[1] = czero;
+		return;
+	}
+	roots[0] = cdiv(q, a);
+	roots[1] = cdiv(c, q);
+}
+
+static void solve_cubic(complex_t a, complex_t b, complex_t c,
+			complex_t roots[3]) {
+
+	/* roots of x^3 + a*x^2 + b*x + c by Cardano's formula 
+	   on the depressed cubic y^3 + p*y + q, x = y - a/3 */
+
+	const complex_t w = { -0.5, 0.86602540378443864676 };
+	const complex_t w2 = { -0.5, -0.86602540378443864676 };
+	complex_t a3 = cscale(1.0 / 3, a);
+	complex_t p = csub(b, cmul(a, a3));
+	complex_t q = cadd(csub(cscale(2.0, cmul(a3, cmul(a3, a3))),
+				cmul(a3, b)), c);
+	complex_t p3 = cscale(1.0 / 3, p);
+	complex_t hq = cscale(0.5, q);
+	complex_t s, u3, u, v;
+
+	/* u^3 = -q/2 + sqrt((q/2)^2 + (p/3)^3), with the
+	   sign of the square root that makes |u^3| largest */
+
+	s = complex_sqrt(cadd(cmul(hq, hq), cmul(p3, cmul(p3, p3))));
+	if (hq.r * s.r + hq.i * s.i > 0)
+		s = cneg(s);
+	u3 = csub(s, hq);
+	u = complex_cbrt(u3);
+
+	if (u.r == 0.0 && u.i == 0.0) {
+		/* then p = q = 0: a triple root */
+		roots[0] = roots[1] = roots[2] = cneg(a3);
+		return;
+	}
+
+	/* the other cube root satisfies u * v = -p/3 */
+
+	v = cdiv(cneg(p3), u);
+	roots[0] = csub(cadd(u, v), a3);
+	roots[1] = csub(cadd(cmul(w, u), cmul(w2, v)), a3);
+	roots[2] = csub(cadd(cmul(w2, u), cmul(w, v)), a3);
+}
+
+static void solve_quartic(complex_t a, complex_t b, complex_t c,
+			complex_t d, complex_t roots[4]) {
+
+	/* roots of x^4 + a*x^3 + b*x^2 + c*x + d by Ferrari's
+	   method on the depressed quartic y^4 + p*y^2 + q*y + r,
+	   x = y - a/4. For a root m of the resolvent cubic 
+	   8m^3 + 8p*m^2 + (2p^2 - 8r)*m - q^2, the quartic is
+	   (y^2 + p/2 + m)^2 - (s*y - q/(2s))^2 with s^2 = 2m */
+
+	uint32 i;
+	complex_t a4 = cscale(0.25, a);
+	complex_t a2 = cmul(a4, a4);
+	complex_t p, q, r, s, m, h, t;
+	complex_t res[3];
+
+	p = csub(b, cscale(6.0, a2));
+	q = cadd(csub(c, cscale(2.0, cmul(a4, b))), 
+			cscale(8.0, cmul(a4, a2)));
+	r = cadd(csub(cadd(d, cmul(a2, b)), cmul(a4, c)),
+			cscale(-3.0, cmul(a2, a2)));
+
+	/* the resolvent cubic, made monic; use its root of 
+	   largest modulus, which is nonzero unless q = 0 */
+
+	solve_cubic(p, csub(cscale(0.25, cmul(p, p)), r),
+			cscale(-0.125, cmul(q, q)), res);
+	m = res[0];
+	for (i = 1; i < 3; i++) {
+		if (cmod(res[i]) > cmod(m))
+			m = res[i];
+	}
+
+	s = complex_sqrt(cscale(2.0, m));
+	h = cadd(cscale(0.5, p), m);
+
+	if (cmod(s) == 0.0) {
+		/* biquadratic: y^2 is a root of z^2 + p*z + r */
+
+		solve_quadratic(complex(1, 0), p, r, res);
+		roots[0] = csub(complex_sqrt(res[0]), a4);
+		roots[1] = csub(cneg(complex_sqrt(res[0])), a4);
+		roots[2] = csub(complex_sqrt(res[1]), a4);
+		roots[3] = csub(cneg(complex_sqrt(res[1])), a4);
+		return;
+	}
+
+	t = cdiv(q, cscale(2.0, s));
+	solve_quadratic(complex(1, 0), cneg(s), cadd(h, t), roots);
+	solve_quadratic(complex(1, 0), s, csub(h, t), roots + 2);
+	for (i = 0; i < 4; i++)
+		roots[i] = csub(roots[i], a4);
+}
+
+static void aberth_refine(complex_t c[], uint32 degree, 
+			complex_t roots[]) {
+
+	/* refine all the roots of the polynomial c[0] (leading) 
+	   to c[degree] together with Aberth's method, which keeps
+	   them apart and also repairs a poor starting root; it 
+	   converges cubically from good starting points, and 
+	   linearly near multiple roots. Convergence is tested for 
+	   each root separately, since the roots can differ in size 
+	   by many orders of magnitude */
+
+	uint32 i, j, k;
+
+	for (k = 0; k < 50; k++) {
+		uint32 converged = 1;
+
+		for (i = 0; i < degree; i++) {
+			complex_t f = c[0];
+			complex_t df = czero;
+			complex_t sum = czero;
+			complex_t n, w;
+
+			for (j = 1; j <= degree; j++) {
+				df = cmac(df, roots[i], f);
+				f = cmac(f, roots[i], c[j]);
+			}
+			if (cmod(f) == 0.0 || cmod(df) == 0.0)
+				continue;
+
+			for (j = 0; j < degree; j++) {
+				complex_t d = csub(roots[i], roots[j]);
+				if (j != i && cmod(d) > 0)
+					sum = cadd(sum, cdiv(complex(1, 0), d));
+			}
+
+			/* the Aberth correction, or the Newton correction
+			   if that would divide by zero or overflow */
+
+			n = cdiv(f, df);
+			w = csub(complex(1, 0), cmul(n, sum));
+			if (cmod(w) > 0)
+				w = cdiv(n, w);
+			if (!(cmod(w) <= DBL_MAX))
+				w = n;
+			if (!(cmod(w) <= DBL_MAX))
+				continue;
+			roots[i] = csub(roots[i], w);
+			if (cmod(w) > 4 * DBL_EPSILON * cmod(roots[i]))
+				converged = 0;
+		}
+		if (converged)
+			break;
+	}
+}
+
+static uint32 roots_accurate(complex_t c[], uint32 degree, 
+			complex_t roots[]) {
+
+	/* nonzero if each root has a small backward error, 
+	   |f(z)| relative to sum |c[i]| |z|^i */
+
+	uint32 i, j;
+
+	for (i = 0; i < degree; i++) {
+		complex_t f = c[0];
+		double scale = cmod(c[0]), m = cmod(roots[i]);
+
+		for (j = 1; j <= degree; j++) {
+			f = cmac(f, roots[i], c[j]);
+			scale = scale * m + cmod(c[j]);
+		}
+		if (!(cmod(f) <= 1e-12 * scale))
+			return 0;
+	}
+	return 1;
+}
+
+static uint32 solve_small(complex_t poly[], uint32 degree, 
+			complex_t roots[]) {
+
+	/* roots of the polynomial of degree 1 to 4 whose 
+	   coefficients are poly[0] (leading) to poly[degree].
+	   Returns 0 if the roots fail the final accuracy check,
+	   so the caller can use the general method instead */
+
+	uint32 i, big;
+	int32 e, emax = INT_MIN;
+	double sigma;
+	complex_t c[5], q[5];
+
+	if (degree == 1) {
+		roots[0] = cneg(cdiv(poly[1], poly[0]));
+		return 1;
+	}
+
+	/* make the polynomial monic in x = sigma * z, with sigma a
+	   power of 2 that makes the largest |c[i]|^(1/i) about 1;
+	   this avoids overflow in the formulas below */
+
+	c[0] = complex(1, 0);
+	for (i = 1; i <= degree; i++) {
+		c[i] = cdiv(poly[i], poly[0]);
+		if (cmod(c[i]) > 0) {
+			frexp(cmod(c[i]), &e);
+			emax = MAX(emax, (e + (int32)i - 1) / (int32)i);
+		}
+	}
+	if (emax == INT_MIN)
+		emax = 0;
+	sigma = ldexp(1.0, emax);
+	for (i = 1; i <= degree; i++)
+		c[i] = cscale(ldexp(1.0, -emax * (int32)i), c[i]);
+
+	switch (degree) {
+	case 2:
+		solve_quadratic(c[0], c[1], c[2], roots);
+		break;
+	case 3:
+		solve_cubic(c[1], c[2], c[3], roots);
+		break;
+	case 4:
+		solve_quartic(c[1], c[2], c[3], c[4], roots);
+		break;
+	}
+	aberth_refine(c, degree, roots);
+
+	if (!roots_accurate(c, degree, roots)) {
+
+		/* the closed forms lose the small roots when the 
+		   roots differ in size by many orders of magnitude,
+		   but the largest root is still accurate. Divide 
+		   it out, solve the quotient, and refine all the 
+		   roots again. Removing the largest root is stable 
+		   when the division starts from the constant term:
+		   with p(z) = (z - r) * Q(z), Q's coefficients in
+		   increasing order are Q_0 = -p_0 / r and 
+		   Q_k = (Q_(k-1) - p_k) / r */
+
+		for (i = 1, big = 0; i < degree; i++) {
+			if (cmod(roots[i]) > cmod(roots[big]))
+				big = i;
+		}
+		if (!(cmod(roots[big]) > 0 && cmod(roots[big]) <= DBL_MAX))
+			return 0;
+
+		roots[0] = roots[big];
+		q[degree - 1] = cneg(cdiv(c[degree], roots[0]));
+		for (i = degree - 1; i; i--) {
+			q[i - 1] = cdiv(csub(q[i], c[i]), roots[0]);
+		}
+
+		if (!solve_small(q, degree - 1, roots + 1))
+			return 0;
+
+		aberth_refine(c, degree, roots);
+		if (!roots_accurate(c, degree, roots))
+			return 0;
+	}
+
+	for (i = 0; i < degree; i++)
+		roots[i] = cscale(sigma, roots[i]);
+	return 1;
+}
+
+/*-----------------------------------------------------------------------*/
 static uint32 jenkins_traub(complex_t poly[], 
 			uint32 degree, complex_t roots[]) {
 
@@ -466,6 +793,13 @@ static uint32 jenkins_traub(complex_t poly[],
 		roots[roots_found] = czero;
 	}
 	w.degree = i;
+
+	/* low degrees have closed-form solutions */
+
+	if (w.degree >= 2 && w.degree <= 4 &&
+			solve_small(poly, w.degree, roots + roots_found)) {
+		return degree;
+	}
 
 	/* initialize */
 
@@ -575,5 +909,37 @@ uint32 find_poly_roots(dd_t *poly, uint32 degree, dd_complex_t *roots) {
 		}
 	}
 
+	return 0;
+}
+
+/*------------------------------------------------------------------*/
+uint32 find_poly_roots_d(double *poly, uint32 degree,
+			double *re, double *im) {
+
+	/* like find_poly_roots but entirely in double precision,
+	   without polishing the roots; for callers that only
+	   need the roots to (nearly) double precision. The real
+	   and imaginary parts of the roots go to re[] and im[] */
+
+	uint32 i;
+	complex_t dcoeffs[MAX_ROOTFINDER_DEGREE + 1];
+	complex_t droots[MAX_ROOTFINDER_DEGREE + 1];
+
+	if (degree == 1) {
+		re[0] = -poly[0] / poly[1];
+		im[0] = 0.0;
+		return 0;
+	}
+
+	for (i = 0; i <= degree; i++)
+		dcoeffs[degree - i] = complex(poly[i], 0.0);
+
+	if (jenkins_traub(dcoeffs, degree, droots) != degree)
+		return 1;
+
+	for (i = 0; i < degree; i++) {
+		re[i] = droots[i].r;
+		im[i] = droots[i].i;
+	}
 	return 0;
 }

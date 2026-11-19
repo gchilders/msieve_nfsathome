@@ -17,6 +17,7 @@ $Id$
 
 #include <msieve.h>
 #include <gmp_xface.h>
+#include <dd.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -354,33 +355,79 @@ int32 evaluate_expression(char *expr, mp_t *res);
 void add_next_factor(msieve_obj *obj, mp_t *n, 
 		enum msieve_factor_type factor_type);
 
-/* definitions for multidimensional minimization */
+/* multidimensional minimization ---------------------------------------*/
 
-#define MAX_VARS 5
+#define MAX_VARS 10
 
-typedef double (*objective_func)(double v[MAX_VARS], void *extra);
+typedef double (*objective_func_d)(double v[MAX_VARS], void *extra);
 
-double minimize(double p[MAX_VARS], uint32 ndim, 
-			double ftol, uint32 max_iter,
-			objective_func callback, void *extra);
+double minimize(double x0[MAX_VARS], uint32 ndim, 
+		double ftol, uint32 max_iter,
+		objective_func_d f, void *extra);
 
-typedef double (*objective_func_hess)(double v[MAX_VARS], 
-					double grad[MAX_VARS],
-					double hess[MAX_VARS][MAX_VARS],
-					void *extra);
+/* zero finding via Newton's method ---------------------------------------*/
 
-double minimize_hess(double p[MAX_VARS], uint32 ndim, 
-			double ftol, uint32 max_iter,
-			objective_func callback, 
-			objective_func_hess callback_hess,
+/* double precision */
+
+typedef double (*objective_func_dnewt)(double v[MAX_VARS], 
+				double h[MAX_VARS], void *extra);
+
+typedef void (*jac_func_d)(double v[MAX_VARS], 
+			double jac[MAX_VARS][MAX_VARS],
 			void *extra);
 
-/* solve a linear system of size n; matrix and b are overwritten */
+typedef struct 
+{
+	uint32 num_vars;
+	objective_func_dnewt f_eval;
+	jac_func_d jac_eval;
+	void *aux;
 
-void solve_dmatrix(double matrix[MAX_VARS][MAX_VARS], 
-			double x[MAX_VARS],
-			double b[MAX_VARS],
-			uint32 n);
+	double x[MAX_VARS];
+} min_data_d_t;
+
+uint32 minimize_newton_d(min_data_d_t *data, double ftol, uint32 max_iter);
+
+/* linear algebra basics --------------------------------------------------*/
+
+void solve_dmatrix(double (*matrix)[MAX_VARS],
+		double *x,
+		double *b,
+		uint32 n);
+
+double determinant(double (*matrix)[MAX_VARS], uint32 n);
+
+/* solve a possibly non-square linear system in the least squares
+   sense, via a rank-revealing QR decomposition; x is a basic
+   solution (zero in nullspace columns), not the minimum-norm 
+   solution. The rank of matrix[][] is returned */
+
+uint32 solve_pinv(double (*matrix)[MAX_VARS],
+		double *x,
+		double *b,
+		uint32 rows, uint32 cols);
+
+/* the two halves of solve_pinv, for callers that want to
+   choose the rank used in the solve */
+
+uint32 rrqr_decomp_d(double (*matrix)[MAX_VARS],
+		double rdiag[MAX_VARS],
+		uint32 permute[MAX_VARS],
+		double cond[MAX_VARS],
+		uint32 rows, uint32 cols);
+
+uint32 rrqr_solve_d(double (*matrix)[MAX_VARS],
+		double rdiag[MAX_VARS],
+		uint32 permute[MAX_VARS],
+		double *x, double *b,
+		uint32 rows, uint32 cols, 
+		uint32 rank);
+
+/* the first half of rrqr_solve_d: overwrite b[] with q' * b,
+   for callers that do their own back substitution */
+
+void rrqr_apply_qt_d(double (*matrix)[MAX_VARS], double *b,
+		uint32 rows, uint32 rank);
 
 /* Dickman's rho function */
 

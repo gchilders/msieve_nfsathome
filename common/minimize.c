@@ -14,6 +14,8 @@ $Id$
 
 #include "common.h"
 
+/********* Derivative-free optimization via Brent's method ****************/
+
 #define PHI 1.618033988749
 #define COMP_PHI (2.0 - PHI)
 
@@ -50,7 +52,7 @@ static double clamp_objective(double f)
 /*-------------------------------------------------------------------------*/
 static double evaluate(double *base, double dist, 
 			double *search_dir, uint32 ndim,
-			objective_func callback, void *extra)
+			objective_func_d callback, void *extra)
 {
 	uint32 i;
 	double curr_pt[MAX_VARS];
@@ -65,7 +67,7 @@ static double evaluate(double *base, double dist,
 static void bracket_min(double *base, double *search_dir,
 			double *a_out, double *b_out, double *c_out,
 			double tol, double *fb_out, uint32 ndim, 
-			objective_func callback, void *extra)
+			objective_func_d callback, void *extra)
 {
 	double a = 0;
 	double fa = evaluate(base, a, search_dir, ndim, callback, extra);
@@ -166,7 +168,7 @@ static double minimize_line_core(double *base, double *search_dir,
 			double a_in, double b_in, double c_in, 
 			double fb_in, double tol, double *min_out, 
 			uint32 ndim, int32 *status,
-			objective_func callback, void *extra)
+			objective_func_d callback, void *extra)
 {
 	int32 i;
 	double a, b, x, w, v, u;
@@ -261,7 +263,7 @@ static double minimize_line_core(double *base, double *search_dir,
 static double minimize_line(double *base, double *search_dir, 
 				uint32 ndim, double ftol,
 				int32 *status,
-				objective_func callback,
+				objective_func_d callback,
 				void *extra)
 {
 	uint32 i;
@@ -319,7 +321,7 @@ static double minimize_line(double *base, double *search_dir,
 /*-------------------------------------------------------------------------*/
 double minimize(double p[MAX_VARS], uint32 ndim, 
 			double ftol, uint32 max_iter,
-			objective_func callback, void *extra)
+			objective_func_d callback, void *extra)
 {
 	uint32 i, j;
 	double best_f, curr_f;
@@ -401,114 +403,288 @@ double minimize(double p[MAX_VARS], uint32 ndim,
 	return best_f;
 }
 
-/*-------------------------------------------------------------------------*/
-#define SWAP(type, a, b) {type tmp = (a); (a) = (b); (b) = tmp; }
-
-void 
-solve_dmatrix(double matrix[MAX_VARS][MAX_VARS], 
-		double x[MAX_VARS], 
-		double b[MAX_VARS], 
-		uint32 n) {
-
-	int32 i, j, k;
-	uint32 permute[MAX_VARS];
-	double pivot;
-
-	for (i = 0; i < n; i++)
-		permute[i] = i;
-
-	for (i = 0; i < n - 1; i++) {
-
-		uint32 pivot_idx = i;
-		double *pivot_row;
-
-		pivot = fabs(matrix[permute[i]][i]);
-
-		for (j = i + 1; j < n; j++) {
-			uint32 new_idx = j;
-			double new_pivot = fabs(matrix[permute[j]][i]);
-
-			if (new_pivot > pivot) {
-				pivot_idx = new_idx;
-				pivot = new_pivot;
-			}
-		}
-		SWAP(int, permute[i], permute[pivot_idx]);
-		pivot_row = matrix[permute[i]];
-		pivot = 1.0 / pivot_row[i];
-
-		for (j = i + 1; j < n; j++) {
-			double *curr_row = matrix[permute[j]];
-			double mult = curr_row[i] * pivot;
-
-			for (k = i + 1; k < n; k++) {
-				curr_row[k] -= mult * pivot_row[k];
-			}
-			b[permute[j]] -= mult * b[permute[i]];
-		}
-	}
-
-	for (i = n - 1; i >= 0; i--) {
-
-		double *curr_row = matrix[permute[i]];
-		double sum = b[permute[i]];
-
-		for (j = i + 1; j < n; j++) {
-			sum -= x[j] * curr_row[j];
-		}
-
-		x[i] = sum / curr_row[i];
-	}
-}
-
-/*-------------------------------------------------------------------------*/
-double minimize_hess(double p[MAX_VARS], uint32 ndim, 
-			double ftol, uint32 max_iter,
-			objective_func callback, 
-			objective_func_hess callback_hess,
-			void *extra)
+/************** Newton's method in double precision *****************/
+static uint32 
+newton_line_search_d(min_data_d_t *m,
+		double h0[MAX_VARS],
+		double s[MAX_VARS],
+		double jac[MAX_VARS][MAX_VARS],
+		double *h0_norm)
 {
+	const double alpha = 1e-4;
+
 	uint32 i, j;
-	double grad[MAX_VARS];
-	double pnew[MAX_VARS];
-	double search_dir[MAX_VARS];
-	double hess[MAX_VARS][MAX_VARS];
-	double best_f, curr_f;
+	uint32 nv = m->num_vars;
+	double k0, k1, k2;
+	double g0, g1, g2;
+	double k_min;
+	double dot, sum;
 
-	for (i = 0, curr_f = 0.0; i < max_iter; i++) {
+	/* Let f(k) = H(x0 + k * s). We want to find k that
+	   minimizes a 1D objective function g(k) = 1/2 * sum(g_i^2) 
+	   for g_i(k) = H_i(x0+k*s).
 
-		int32 status = 0;
+	   Using k=1 is the standard Newton step, but if this
+	   doesn't minimize f sufficiently then we can iteratively
+	   choose a smaller k. If xk = x0 + k * dir, then
+	   g(k) = 1/2 * H(xk)^T * H(xk) and grad(g) = J^T * H, 
+	   where J is the input jacobian of H k=0 */
 
-		best_f = clamp_objective(callback_hess(p, grad, hess, extra));
+	/* start with grad(g(k)) at k=0 and verify that s is
+	   a descent direction at x0, i.e. 
+	   
+	   dot(grad(g(0)), dir) < 0 */
 
-		for (j = 0; j < ndim; j++) {
-			grad[j] = -grad[j];
-			pnew[j] = p[j];
+	for (i = 0, dot = 0.0; i < nv; i++) {
+		for (j = 0, sum = 0.0; j < nv; j++)
+			sum += jac[j][i] * h0[j];
+		dot += sum * s[i];
+	}
+	if (dot >= 0.0) {
+		printf("not a descent direction\n");
+		dot = -dot;
+		for (i = 0; i < nv; i++)
+			s[i] = -s[i];
+	}
+
+	/* set min step size */
+
+	for (i = 0, k0 = 0.0; i < nv; i++) {
+		double t = fabs(s[i]) / MAX(fabs(m->x[i]), 1.0);
+		k0 = MAX(k0, t);
+	}
+	k_min = MIN(0.01, 1e-7 / k0);
+
+	k0 = 1.0;  /* start with Newton step */
+	g0 = 0.5 * (*h0_norm) * (*h0_norm);
+	for (i = 0; i < 10; i++) {
+		double x1[MAX_VARS];
+		double h1[MAX_VARS];
+		double h1_norm;
+
+		if (k0 < k_min)
+			break;
+
+		/* evaluate H(x0 + k0 * s) and its value of g */
+
+		for (j = 0; j < nv; j++)
+			x1[j] = m->x[j] + k0 * s[j];
+		h1_norm = m->f_eval(x1, h1, m->aux);
+#if 1
+		printf("k %lf norm %le\n", k0, h1_norm);
+#endif
+		g1 = 0.5 * h1_norm * h1_norm;
+
+		/* check for sufficient decrease; on success
+		   the new point and its H become current */
+
+		if (g1 <= g0 + alpha * k0 * dot) {
+			for (j = 0; j < nv; j++) {
+				m->x[j] = x1[j];
+				h0[j] = h1[j];
+			}
+			*h0_norm = h1_norm;
+			return 1;
 		}
 
-		solve_dmatrix(hess, search_dir, grad, ndim);
+		/* try smaller k1 = smaller k0 */
 
-		curr_f = minimize_line(pnew, search_dir, ndim,
-					MAX(ftol, 1e-7), &status, 
-					callback, extra);
+		if (i == 0) {
+			/* first iteration has 3 numbers, grad(g(x0))
+			   and two values of g; construct an interpolating
+			   quadratic for g and compute the value of k
+			   that minimizes it */
 
-		if (curr_f < best_f) {
-			for (j = 0; j < ndim; j++)
-				p[j] = pnew[j];
+			k1 = -dot / (2.0 * (g1 - g0 - dot));
 		}
 		else {
-			printf("line minimize failed\n");
-			curr_f = best_f;
+			/* succeeding iterations have 4 numbers, the
+			   above 3 plus g from iteration i-1. Construct
+			   an interpolating cubic and minimize */
+
+			double rhs1 = g1 - g0 - k0 * dot;
+			double rhs2 = g2 - g0 - k2 * dot;
+			double a = (rhs1 / (k0 * k0) - 
+					rhs2 / (k2 * k2)) / (k0 - k2);
+			double b = (-k2 * rhs1 / (k0 * k0) +
+					k0 * rhs2 / (k2 * k2)) / (k0 - k2);
+			if (a == 0.0)
+				k1 = -dot / (2 * b);
+			else {
+				double disc = b * b - 3 * a * dot;
+				if (disc < 0.0)
+					k1 = 0.5 * k0;
+				else if (b < 0.0)
+					k1 = (-b + sqrt(disc)) / (3 * a);
+				else
+					k1 = -dot / (b + sqrt(disc));
+			}
+			k1 = MIN(k1, 0.5 * k0);
 		}
 
-		if (status)
-			return curr_f;
-
-		if (2.0 * fabs(best_f - curr_f) <= ftol *
-				(fabs(best_f) + fabs(curr_f) + 1e-10))
-			break;
+		k2 = k0;
+		g2 = g1;
+		k0 = MAX(k1, 0.1 * k0);
 	}
 
-	return curr_f;
+	return 0;
 }
 
+/*--------------------------------------------------------------------*/
+static double
+pow2_recip(double x)
+{
+	/* the power of 2 closest to 1/x, so that scaling by
+	   it is exact */
+
+	int e;
+
+	if (x == 0.0)
+		return 1.0;
+	frexp(x, &e);
+	return ldexp(1.0, 1 - e);
+}
+
+static void
+equilibrate_d(double jac[MAX_VARS][MAX_VARS],
+		double qr[MAX_VARS][MAX_VARS],
+		double row_scale[MAX_VARS],
+		double col_scale[MAX_VARS],
+		uint32 n)
+{
+	/* the entries of the jacobian can vary by many orders
+	   of magnitude, and the rank decisions in the QR
+	   decomposition are relative to the largest column,
+	   so a jacobian that is only badly scaled would
+	   look rank-deficient. Compute qr = R * jac * C for
+	   diagonal R and C that make the largest entry of
+	   each row and column of qr close to 1. Then
+
+	   jac * s = -h becomes qr * (C^-1 * s) = -R * h */
+
+	uint32 i, j;
+
+	for (i = 0; i < n; i++) {
+		double maxval = 0.0;
+		for (j = 0; j < n; j++)
+			maxval = MAX(maxval, fabs(jac[i][j]));
+		row_scale[i] = pow2_recip(maxval);
+	}
+
+	for (j = 0; j < n; j++) {
+		double maxval = 0.0;
+		for (i = 0; i < n; i++)
+			maxval = MAX(maxval, fabs(jac[i][j] * row_scale[i]));
+		col_scale[j] = pow2_recip(maxval);
+	}
+
+	for (i = 0; i < n; i++) {
+		for (j = 0; j < n; j++)
+			qr[i][j] = jac[i][j] * row_scale[i] * col_scale[j];
+	}
+}
+
+/*--------------------------------------------------------------------*/
+uint32 
+minimize_newton_d(min_data_d_t * data,
+		double ftol, uint32 max_iter)
+{
+	uint32 i, iter;
+	uint32 nv = data->num_vars;
+	double cond0 = 1.0;
+	double h_norm0;
+	double h_norm;
+	double h[MAX_VARS]; 
+	uint32 success = 1;
+	double s_norm = 1e100;
+	double s_norm_old = 1e100;
+
+	const double x_eps = 1e-12;
+
+	/* the line search updates h and h_norm along with x,
+	   so H only has to be computed here for the start point */
+
+	h_norm0 = h_norm = data->f_eval(data->x, h, data->aux);
+
+	for (iter = 0; success && iter < max_iter; iter++) {
+
+		uint32 rank, max_rank;
+		double x_norm;
+		double hneg[MAX_VARS]; 
+		double s[MAX_VARS];
+		double jac[MAX_VARS][MAX_VARS];
+		double qr[MAX_VARS][MAX_VARS];
+		double rdiag[MAX_VARS];
+		double cond[MAX_VARS];
+		double row_scale[MAX_VARS];
+		double col_scale[MAX_VARS];
+		uint32 permute[MAX_VARS];
+
+		for (i = 0, x_norm = 0.0; i < nv; i++)
+			x_norm += data->x[i] * data->x[i];
+		x_norm = sqrt(x_norm);
+
+		/* compute, scale and decompose the jacobian, keeping 
+		   the original for the line search; save the initial
+		   worst-case condition number */
+
+		data->jac_eval(data->x, jac, data->aux);
+		equilibrate_d(jac, qr, row_scale, col_scale, nv);
+		rank = rrqr_decomp_d(qr, rdiag, permute, cond, nv, nv);
+		if (iter == 0 && rank > 0)
+			cond0 = cond[rank - 1];
+
+		/* as we approach an optimum, an ill-conditioned 
+		   jacobian is possible. If the condition number 
+		   is large and rising compared to the initial 
+		   condition number, use a reduced-rank approximation 
+		   of the jacobian to compute the newton direction.
+		   The threshold is lower than in the multiple 
+		   precision version, since double precision runs 
+		   out of digits sooner */
+
+		max_rank = rank;
+		while (iter > 1 && max_rank > 1 && 
+		       cond[max_rank - 1] > 1e8 && 
+		       cond[max_rank - 1] > 1e4 * cond0) {
+			max_rank--;
+		}
+
+		/* iteration can stop if the relative magnitude 
+		   of H is near zero when past two iterations. 
+		   It also has to stop when the Newton correction 
+		   becomes too small */
+#if 1
+		printf("newt %u hnorm %.6le snorm %.6le "
+			"cond %.3le rank %u\n", 
+			iter, h_norm, s_norm, 
+			rank > 0 ? cond[rank - 1] : 0.0, max_rank);
+#endif
+		if (iter > 1 &&
+		    (h_norm < ftol * h_norm0 || 
+		     s_norm < x_eps * x_norm ||
+		     s_norm < 1e-10 * s_norm_old))
+			break;
+
+		/* compute next Newton direction and its norm */
+
+		for (i = 0; i < nv; i++)
+			hneg[i] = -h[i] * row_scale[i];
+		rrqr_solve_d(qr, rdiag, permute, s, hneg, 
+				nv, nv, max_rank);
+		for (i = 0; i < nv; i++)
+			s[i] *= col_scale[i];
+
+		s_norm_old = s_norm;
+		for (i = 0, s_norm = 0.0; i < nv; i++)
+			s_norm += s[i] * s[i];
+		s_norm = sqrt(s_norm);
+
+		/* perform backtracking line search (updates 
+		   x, h, h_norm) */
+
+		success = newton_line_search_d(data, h, s, jac, &h_norm);
+	}
+
+	return success;
+}

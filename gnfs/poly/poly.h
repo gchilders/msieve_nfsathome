@@ -109,6 +109,12 @@ uint32 analyze_poly_roots_projective(mpz_poly_t *poly,
 				uint32 prime_bound,
 				double *result);
 
+/* a fast approximation to analyze_poly_roots_projective, using
+   only p = 2, 3, 5, 7 and powers up to 2^8, 3^5, 5^3, 7^2 */
+
+uint32 analyze_poly_roots_projective_approx(mpz_poly_t *poly, 
+					double *result);
+
 void get_poly_combined_score(poly_select_t *poly);
 
 void analyze_poly(poly_config_t *config, poly_select_t *poly);

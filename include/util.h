@@ -191,6 +191,12 @@ void * aligned_malloc(size_t len, uint32 align);
 void aligned_free(void *newptr);
 uint64 read_clock(void);
 double get_cpu_time(void);
+
+/* CPU time of the calling thread only. get_cpu_time() measures
+   the whole process except on Windows, so deltas of it taken in
+   different threads cannot be added up */
+
+double get_thread_cpu_time(void);
 void set_idle_priority(void);
 uint64 get_file_size(char *name);
 uint64 get_ram_size(void);

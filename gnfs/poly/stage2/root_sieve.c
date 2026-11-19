@@ -158,14 +158,13 @@ typedef struct {
 #define MAX_BOUNDS 5
 
 void
-root_sieve_run_core(poly_rootopt_t *data, double initial_norm,
-			double alpha_proj)
+root_sieve_run_core(poly_rootopt_t *data, stage2_curr_data_t *s,
+			double initial_norm, double alpha_proj)
 {
 	uint32 i;
 	msieve_obj *obj = data->obj;
-	stage2_curr_data_t *s = (stage2_curr_data_t *)data->internal;
 	root_sieve_t *rs = &s->root_sieve;
-	curr_poly_t *c = &s->curr_poly;
+	curr_poly_t *c = s->curr_poly;
 	double alpha_bias = exp(-alpha_proj);
 	uint32 num_bounds;
 	bound_t bounds[MAX_BOUNDS];
@@ -279,7 +278,7 @@ root_sieve_run_core(poly_rootopt_t *data, double initial_norm,
 	for (i = 0; i < rs->root_heap.num_entries; i++) {
 		rotation_t *r = rs->root_heap.entries + i;
 
-		optimize_final(r->x, r->y, r->z, data);
+		optimize_final(r->x, r->y, r->z, data, s);
 
 		if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
 			return;
@@ -288,15 +287,15 @@ root_sieve_run_core(poly_rootopt_t *data, double initial_norm,
 
 /*-------------------------------------------------------------------------*/
 void
-root_sieve_run(poly_rootopt_t *data, double curr_norm, double alpha_proj)
+root_sieve_run(poly_rootopt_t *data, stage2_curr_data_t *s,
+		double curr_norm, double alpha_proj)
 {
-	stage2_curr_data_t *s = (stage2_curr_data_t *)data->internal;
-	curr_poly_t *c = &s->curr_poly;
+	curr_poly_t *c = s->curr_poly;
 	root_sieve_t *rs = &s->root_sieve;
 
 	init_sieve(c, rs, data->degree, -alpha_proj);
 
-	root_sieve_run_core(data, curr_norm, alpha_proj);
+	root_sieve_run_core(data, s, curr_norm, alpha_proj);
 }
 
 /*-------------------------------------------------------------------------*/

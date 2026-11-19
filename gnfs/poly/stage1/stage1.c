@@ -74,39 +74,22 @@ stage1_bounds_update(poly_search_t *poly, poly_coeff_t *c)
 }
 
 /*------------------------------------------------------------------------*/
-/* infrastructure for submitting stage 1 hits to the stage 2 thread pool */
-
-typedef struct {
-	stage1_callback_t callback;
-	void *callback_data;
-
-	mpz_t ad;
-	mpz_t p;
-	mpz_t m;
-} stage1_hit_data_t;
-
-static void
-stage1_hit_free(void *data, int threadid)
+uint32
+stage1_add_elapsed(stage1_sieve_data_t *d, double elapsed)
 {
-	stage1_hit_data_t *hit_data = (stage1_hit_data_t *)data;
+	if (d->deadline == 0)
+		return 0;
 
-	mpz_clear(hit_data->ad);
-	mpz_clear(hit_data->p);
-	mpz_clear(hit_data->m);
-	free(hit_data);
+	mutex_lock(&d->elapsed_mutex);
+	d->elapsed_total += elapsed;
+	if (d->elapsed_total > d->deadline)
+		d->deadline_hit = 1;
+	mutex_unlock(&d->elapsed_mutex);
+
+	return d->deadline_hit;
 }
 
-static void
-stage1_hit_run(void *data, int threadid)
-{
-	stage1_hit_data_t *hit_data = (stage1_hit_data_t *)data;
-
-	hit_data->callback(hit_data->ad,
-			   hit_data->p,
-			   hit_data->m,
-			   hit_data->callback_data);
-}
-
+/*------------------------------------------------------------------------*/
 void
 handle_collision(task_data_t *task, 
 		uint64 p, uint64 special_q,
@@ -183,28 +166,11 @@ handle_collision(task_data_t *task,
 	mpz_submul(c->m, c->tmp2, c->p);
 	mpz_tdiv_q(c->m, c->m, c->tmp1);
 
-	{
-		/* submit the hit to the stage 2 thread pool */
+	/* pass the hit on; the callback is thread-safe, and
+	   copies what it needs if it works asynchronously */
 
-		task_control_t task_control;
-		stage1_sieve_data_t *d = task->d;
-		stage1_hit_data_t *hit_data = (stage1_hit_data_t *)
-					xmalloc(sizeof(stage1_hit_data_t));
-
-		hit_data->callback = d->poly->callback;
-		hit_data->callback_data = d->poly->callback_data;
-		mpz_init_set(hit_data->ad, c->high_coeff);
-		mpz_init_set(hit_data->p, c->p);
-		mpz_init_set(hit_data->m, c->m);
-
-		task_control.init = NULL;
-		task_control.run = stage1_hit_run;
-		task_control.shutdown = stage1_hit_free;
-		task_control.data = hit_data;
-
-		threadpool_add_task(d->stage2_threadpool,
-					&task_control, 1);
-	}
+	task->d->poly->callback(c->high_coeff, c->p, c->m,
+				task->d->poly->callback_data);
 }
 
 /*------------------------------------------------------------------------*/
@@ -476,14 +442,19 @@ free_ad_sieve(sieve_t *sieve)
 /*------------------------------------------------------------------------*/
 static void
 stage1_sieve_data_init(stage1_sieve_data_t *d, 
-		msieve_obj *obj, poly_search_t *poly)
+		msieve_obj *obj, poly_search_t *poly,
+		uint32 num_threads, uint32 deadline)
 {
 	uint32 i;
-	uint32 num_threads;
 	thread_control_t thread_control;
 
 	d->obj = obj;
 	d->poly = poly;
+
+	d->deadline = deadline;
+	d->elapsed_total = 0;
+	d->deadline_hit = 0;
+	mutex_init(&d->elapsed_mutex);
 
 	/* stage 1 can optionally be restricted to large special-q */
 
@@ -498,23 +469,21 @@ stage1_sieve_data_init(stage1_sieve_data_t *d,
 		}
 	}
 
-	/* account for multiple threads; we allocate a thread pool
-	   with a number of threads requested, where each thread
-	   deals with a single leading coefficient. We also allocate
-	   another thread pool with a single thread, that runs stage
-	   2. Eventually the latter can be made more concurrent. */
+	/* we allocate a thread pool with the number of threads
+	   the caller chose, where each thread deals with a single
+	   leading coefficient. Hits go straight to the stage 1 
+	   callback, which typically queues them for the stage 2 
+	   thread pool */
+
+	d->num_threads = num_threads = MAX(1, num_threads);
 
 #ifdef HAVE_CUDA
-	num_threads = MAX(1, obj->num_threads);
-	d->num_threads = num_threads = MIN(4, num_threads);
 	d->hw_data = gpu_sieve_data_init(obj, d->num_threads);
 
 	thread_control.init = gpu_thread_data_init;
 	thread_control.shutdown = gpu_thread_data_free;
 	thread_control.data = d;
 #else
-	d->num_threads = num_threads = MAX(1, obj->num_threads);
-
 	thread_control.init = cpu_thread_data_init;
 	thread_control.shutdown = cpu_thread_data_free;
 	thread_control.data = d;
@@ -531,11 +500,6 @@ stage1_sieve_data_init(stage1_sieve_data_t *d,
 	d->stage1_threadpool = threadpool_init(num_threads,
 					MAX(10, num_threads),
 					&thread_control);
-
-	thread_control.init = NULL;
-	thread_control.shutdown = NULL;
-	thread_control.data = NULL;
-	d->stage2_threadpool = threadpool_init(1, 1000, &thread_control);
 }
 
 /*------------------------------------------------------------------------*/
@@ -549,12 +513,10 @@ void stage1_sieve_data_free(stage1_sieve_data_t *d)
 		threadpool_drain(d->stage1_threadpool, 1);
 	}
 
-	/* shut down the stage 1 threadpool first, since
-	   we don't want it feeding the stage 2 threadpool
-	   after it has been freed */
+	/* once this returns, no more hits are produced */
 
 	threadpool_free(d->stage1_threadpool);
-	threadpool_free(d->stage2_threadpool);
+	mutex_free(&d->elapsed_mutex);
 
 	for (i = 0; i < d->num_threads; i++) {
 		sieve_fb_free(d->threads[i].sieve_p_fb);
@@ -706,21 +668,25 @@ task_data_run(void *data, int threadid)
 {
 	task_data_t *task = (task_data_t *)data;
 
+	/* coefficients still queued when the deadline
+	   passes are skipped */
+
+	if (task->d->deadline_hit)
+		return;
+
 	search_coeff_core(task, threadid);
 }
 
-static double search_coeff_async(stage1_sieve_data_t * d,
+static void search_coeff_async(stage1_sieve_data_t * d,
 			poly_coeff_t *c, double coeff_deadline)
 {
 	/* submit a leading coefficient asynchronously to the
 	   thread pool; we copy the coefficient so the input
 	   one can be overwritten by calling code */
 
-	uint32 i;
 	task_control_t task_control;
 	task_data_t *task_data = (task_data_t *)xmalloc(sizeof(task_data_t));
 	poly_coeff_t *c2 = poly_coeff_init();
-	double cumulative_elapsed = 0;
 
 	poly_coeff_copy(c2, c);
 
@@ -735,18 +701,13 @@ static double search_coeff_async(stage1_sieve_data_t * d,
 	task_control.data = task_data;
 
 	threadpool_add_task(d->stage1_threadpool, &task_control, 1);
-
-	for (i = 0; i < d->num_threads; i++)
-		cumulative_elapsed += d->threads[i].cumulative_elapsed;
-	return cumulative_elapsed;
 }
 
 /*------------------------------------------------------------------------*/
 static void
-search_coeffs(stage1_sieve_data_t *d, uint32 deadline)
+search_coeffs(stage1_sieve_data_t *d)
 {
 	double deadline_per_coeff;
-	double cumulative_time = 0;
 	sieve_t ad_sieve;
 	poly_search_t *poly = d->poly;
 	poly_coeff_t *c = poly_coeff_init();
@@ -778,15 +739,16 @@ search_coeffs(stage1_sieve_data_t *d, uint32 deadline)
 
 		stage1_bounds_update(poly, c);
 
-		/* execute search */
+		/* execute search. The overall deadline is enforced 
+		   by the worker threads, which stop as soon as their 
+		   shared CPU time passes it */
 
-		cumulative_time = search_coeff_async(
-					d, c, deadline_per_coeff);
+		search_coeff_async(d, c, deadline_per_coeff);
 
 		if (d->obj->flags & MSIEVE_FLAG_STOP_SIEVING)
 			break;
 
-		if (deadline && cumulative_time > deadline)
+		if (d->deadline_hit)
 			break;
 	}
 
@@ -826,9 +788,10 @@ poly_stage1_run(msieve_obj *obj, poly_stage1_t *data)
 	stage1_sieve_data_t sieve_data;
 
 	poly_search_init(&poly, data);
-	stage1_sieve_data_init(&sieve_data, obj, &poly);
+	stage1_sieve_data_init(&sieve_data, obj, &poly, 
+				data->num_threads, data->deadline);
 
-	search_coeffs(&sieve_data, data->deadline);
+	search_coeffs(&sieve_data);
 
 	stage1_sieve_data_free(&sieve_data);
 	poly_search_free(&poly);

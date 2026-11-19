@@ -16,6 +16,7 @@ $Id$
 #define _GNFS_POLY_POLY_SKEW_H_
 
 #include "poly.h"
+#include <thread.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,7 +24,13 @@ extern "C" {
 
 /* external interface to skewed polynomial selector */
 
-/* interface to stage 1 */
+/* interface to stage 1. The search uses num_threads threads
+   (a GPU build supports at most POLY_STAGE1_MAX_GPU_THREADS).
+   The callback is made from stage 1 worker threads, possibly 
+   several at once, so it must be thread-safe; the inputs are 
+   only valid during the call */
+
+#define POLY_STAGE1_MAX_GPU_THREADS 4
 
 typedef void (*stage1_callback_t)(mpz_t ad, mpz_t p, mpz_t m, void *extra);
 
@@ -34,6 +41,7 @@ typedef struct {
 	uint32 degree;
 	double norm_max;
 	uint32 deadline;
+	uint32 num_threads;
 	stage1_callback_t callback;
 	void *callback_data;
 } poly_stage1_t;
@@ -45,31 +53,32 @@ void poly_stage1_free(poly_stage1_t *data);
 void poly_stage1_run(msieve_obj *obj, poly_stage1_t *data);
 
 
-/* interface to size optimization */
+/* interface to size optimization: configuration, and a
+   callback for polynomials that pass the size bound */
 
 typedef void (*sizeopt_callback_t)(uint32 deg, mpz_t *alg_coeffs, 
 			mpz_t *rat_coeffs, double sizeopt_norm, 
-			double projective_alpha, void *extra);
+			double projective_alpha, double eff_norm,
+			void *extra);
 typedef struct {
 	mpz_t gmp_N;
 	uint32 degree;
 	double max_stage1_norm;
 	double max_sizeopt_norm;
 
-	void *internal;
-
 	sizeopt_callback_t callback;
 	void *callback_data;
 } poly_sizeopt_t;
 
 void poly_sizeopt_init(poly_sizeopt_t *data,
+		      uint32 degree,
 		      sizeopt_callback_t callback,
 		      void *callback_data);
 void poly_sizeopt_free(poly_sizeopt_t *data);
-void poly_sizeopt_run(poly_sizeopt_t *data, mpz_t ad, mpz_t p, mpz_t d);
 
 
-/* interface to root optimization */
+/* interface to root optimization: configuration, and a
+   callback for polynomials that pass the E-value bound */
 
 typedef void (*rootopt_callback_t)(void *extra, uint32 deg,
 				mpz_t * coeff1, mpz_t * coeff2,
@@ -86,8 +95,6 @@ typedef struct {
 	double min_e;
 	double min_e_bernstein;
 
-	void *internal;
-
 	rootopt_callback_t callback;
 	void *callback_data;
 } poly_rootopt_t;
@@ -96,9 +103,53 @@ void poly_rootopt_init(poly_rootopt_t *data, msieve_obj *obj,
 		      rootopt_callback_t callback,
 		      void *callback_data);
 void poly_rootopt_free(poly_rootopt_t *data);
-void poly_rootopt_run(poly_rootopt_t *data, mpz_t *alg_coeffs, 
-			mpz_t *rat_coeffs, double sizeopt_norm, 
-			double projective_alpha);
+
+
+/* stage 2 runs size and/or root optimization on a pool of
+   num_threads threads, where each thread has private state
+   for both. sizeopt or rootopt may be NULL if that part is
+   not wanted, and must be fully configured before work is
+   submitted.
+
+   If both are present, a size-optimized polynomial that
+   passes the size bound goes straight to root optimization
+   in the same thread, and the size optimization callback 
+   is not made; otherwise that callback gets the polynomial.
+
+   The submit functions copy their inputs and may be called
+   from several threads at once; they block only while the
+   queue is full. Callbacks are made from the worker threads,
+   concurrently with each other, so they must be thread-safe.
+   poly_stage2_drain() waits for all queued work to finish;
+   poly_stage2_free() stops the pool, abandoning work that 
+   has not started */
+
+typedef struct {
+	uint32 num_threads;
+	struct threadpool *pool;
+	void *threads;
+
+	poly_sizeopt_t *sizeopt;
+	poly_rootopt_t *rootopt;
+} poly_stage2_t;
+
+void poly_stage2_init(poly_stage2_t *s, uint32 num_threads,
+			poly_sizeopt_t *sizeopt,
+			poly_rootopt_t *rootopt);
+void poly_stage2_free(poly_stage2_t *s);
+void poly_stage2_drain(poly_stage2_t *s);
+
+/* queue a stage 1 hit for size optimization */
+
+void poly_stage2_submit_sizeopt(poly_stage2_t *s, 
+			mpz_t ad, mpz_t p, mpz_t d);
+
+/* queue a polynomial for root optimization; a sizeopt_norm of
+   zero means the size score has to be recomputed */
+
+void poly_stage2_submit_rootopt(poly_stage2_t *s, 
+			mpz_t *alg_coeffs, mpz_t *rat_coeffs, 
+			double sizeopt_norm, double projective_alpha);
 
 #ifdef __cplusplus
 }

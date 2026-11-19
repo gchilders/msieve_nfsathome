@@ -238,8 +238,17 @@ typedef struct {
 	stage1_sieve_thread_data_t * threads;
 
 	struct threadpool *stage1_threadpool;
-	struct threadpool *stage2_threadpool;
 	void * hw_data;
+
+	/* the search deadline (0 means none), in CPU seconds 
+	   summed over all stage 1 threads. Threads add their 
+	   time to elapsed_total as they go, via stage1_add_elapsed,
+	   and stop when deadline_hit is set */
+
+	double deadline;
+	double elapsed_total;
+	volatile uint32 deadline_hit;
+	mutex_t elapsed_mutex;
 
 	double min_specialq;  /* from 'min_specialq=', or 0 */
 } stage1_sieve_data_t;
@@ -272,6 +281,12 @@ void stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 typedef struct {
 	uint32 w[4];
 } uint128;
+
+/* add elapsed CPU seconds of one thread to the shared total;
+   returns nonzero if the search deadline has passed, after 
+   which all stage 1 threads should stop */
+
+uint32 stage1_add_elapsed(stage1_sieve_data_t *d, double elapsed);
 
 void handle_collision(task_data_t *task, 
 			uint64 p, uint64 special_q,

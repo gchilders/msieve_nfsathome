@@ -334,7 +334,15 @@ are usable by the library:
                    works on more but smaller collision problems
    stage2_norm=X   the maximum norm value for -nps and -npr
    min_evalue=X    the minimum E-value score of saved polyomials
-   poly_deadline=X stop searching after X seconds (0 means search forever)
+   poly_deadline=X stop searching after X seconds of stage 1 CPU time,
+                   summed over all stage 1 threads (0 means search
+                   forever)
+   stage1_threads=X  use X threads for -np1 (default: the number of
+                   threads given by '-t'; at most 4 when stage 1 uses
+                   a graphics card)
+   stage2_threads=X  use X threads for -nps and -npr (default: the
+                   number of threads given by '-t'). When stage 1 runs
+                   too, these are in addition to the stage 1 threads
    X,Y             same as 'min_coeff=X max_coeff=Y'
 
 The format of polynomials in <data_file_name>.p matches the format used

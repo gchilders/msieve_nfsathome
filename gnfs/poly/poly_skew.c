@@ -15,11 +15,35 @@ $Id$
 #include "poly_skew.h"
 
 /*------------------------------------------------------------------*/
+/* the stage 1 and stage 2 callbacks run in worker threads, 
+   several at a time, so shared output is guarded by a mutex */
+
+typedef struct {
+	FILE *fp;
+	mutex_t mutex;
+} locked_file_t;
+
+static void
+locked_file_open(locked_file_t *f, char *name, char *mode)
+{
+	f->fp = fopen(name, mode);
+	mutex_init(&f->mutex);
+}
+
+static void
+locked_file_close(locked_file_t *f)
+{
+	fclose(f->fp);
+	mutex_free(&f->mutex);
+}
+
+/*------------------------------------------------------------------*/
 /* callback for root optimization */
 
 typedef struct {
 	FILE *all_poly_file;
 	poly_config_t *config;
+	mutex_t mutex;  /* guards all_poly_file and config */
 } rootopt_callback_data_t;
 
 static void
@@ -55,6 +79,8 @@ rootopt_callback(void *extra, uint32 degree,
 	poly.combined_score = combined_score;
 	poly.skewness = skewness;
 
+	mutex_lock(&data->mutex);
+
 	printf("save %le %.4lf %.2lf %le rroots %u\n", size_score,
 			root_score, skewness, combined_score,
 			num_real_roots);
@@ -70,42 +96,39 @@ rootopt_callback(void *extra, uint32 degree,
 	fflush(data->all_poly_file);
 
 	save_poly(config, &poly);
+
+	mutex_unlock(&data->mutex);
+
 	mpz_poly_free(rpoly);
 	mpz_poly_free(apoly);
 }
 
 /*------------------------------------------------------------------*/
-/* callbacks for size optimization */
+/* callback for size optimization alone; when root optimization
+   also runs, stage 2 passes polynomials on to it internally */
 
-typedef struct {
-	poly_rootopt_t *rootopt;
-	rootopt_callback_data_t *rootopt_callback;
-} sizeopt_callback_data_t;
-
-static void sizeopt_callback(uint32 deg, mpz_t *alg_coeffs, mpz_t *rat_coeffs, 
+static void sizeopt_callback_log(uint32 deg, 
+				mpz_t *alg_coeffs, mpz_t *rat_coeffs, 
 				double sizeopt_norm, double projective_alpha, 
-				void *extra)
-{
-	sizeopt_callback_data_t *callback = (sizeopt_callback_data_t *)extra;
-
-	poly_rootopt_run(callback->rootopt, alg_coeffs, 
-			rat_coeffs, sizeopt_norm, projective_alpha);
-}
-
-static void sizeopt_callback_log(uint32 deg, mpz_t *alg_coeffs, mpz_t *rat_coeffs, 
-				double sizeopt_norm, double projective_alpha, 
-				void *extra)
+				double eff_norm, void *extra)
 {
 	uint32 i;
-	FILE *mfile = (FILE *)extra;
+	locked_file_t *mfile = (locked_file_t *)extra;
+
+	/* the score written out is the effective norm the size
+	   bound applies to, not the plain norm */
+
+	(void)sizeopt_norm;
+	mutex_lock(&mfile->mutex);
 
 	for (i = deg; (int32)i >= 0; i--)
-		gmp_fprintf(mfile, "%Zd ", alg_coeffs[i]);
+		gmp_fprintf(mfile->fp, "%Zd ", alg_coeffs[i]);
 
-	gmp_fprintf(mfile, "%Zd %Zd %.2lf %le\n", rat_coeffs[1], 
-				rat_coeffs[0], projective_alpha, 
-				exp(projective_alpha) * sizeopt_norm);
-	fflush(mfile);
+	gmp_fprintf(mfile->fp, "%Zd %Zd %.2lf %le\n", rat_coeffs[1], 
+				rat_coeffs[0], projective_alpha, eff_norm);
+	fflush(mfile->fp);
+
+	mutex_unlock(&mfile->mutex);
 }
 
 /*------------------------------------------------------------------*/
@@ -113,17 +136,22 @@ static void sizeopt_callback_log(uint32 deg, mpz_t *alg_coeffs, mpz_t *rat_coeff
 
 static void stage1_callback(mpz_t ad, mpz_t p, mpz_t m, void *extra) {
 	
-	poly_sizeopt_t *data = (poly_sizeopt_t *)extra;
+	/* queue the hit for the stage 2 threads */
 
-	poly_sizeopt_run(data, ad, p, m);
+	poly_stage2_t *stage2 = (poly_stage2_t *)extra;
+
+	poly_stage2_submit_sizeopt(stage2, ad, p, m);
 }
 
 static void stage1_callback_log(mpz_t ad, mpz_t p, mpz_t m, void *extra) {
 	
-	FILE *mfile = (FILE *)extra;
+	locked_file_t *mfile = (locked_file_t *)extra;
+
+	mutex_lock(&mfile->mutex);
 	gmp_printf("%Zd %Zd %Zd\n", ad, p, m);
-	gmp_fprintf(mfile, "%Zd %Zd %Zd\n", ad, p, m);
-	fflush(mfile);
+	gmp_fprintf(mfile->fp, "%Zd %Zd %Zd\n", ad, p, m);
+	fflush(mfile->fp);
+	mutex_unlock(&mfile->mutex);
 }
 
 /*------------------------------------------------------------------*/
@@ -135,13 +163,16 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 	poly_stage1_t stage1_data;
 	poly_sizeopt_t sizeopt_data;
 	poly_rootopt_t rootopt_data;
-	sizeopt_callback_data_t sizeopt_callback_data;
+	poly_stage2_t stage2_data;
 	rootopt_callback_data_t rootopt_callback_data;
 	char buf[2048];
-	FILE *stage1_outfile = NULL;
-	FILE *sizeopt_outfile = NULL;
+	FILE *infile = NULL;
+	locked_file_t stage1_outfile;
+	locked_file_t sizeopt_outfile;
 	const char *lower_limit = NULL;
 	const char *upper_limit = NULL;
+	uint32 stage1_threads = 0;
+	uint32 stage2_threads = 0;
 
 	/* make sure the configured stages have the bounds that
 	   they need. We only have to check maximum bounds, since
@@ -178,6 +209,14 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 		if (tmp != NULL)
 			upper_limit = tmp + 10;
 
+		tmp = strstr(obj->nfs_args, "stage1_threads=");
+		if (tmp != NULL)
+			stage1_threads = strtoul(tmp + 15, NULL, 10);
+
+		tmp = strstr(obj->nfs_args, "stage2_threads=");
+		if (tmp != NULL)
+			stage2_threads = strtoul(tmp + 15, NULL, 10);
+
 		/* old-style 'X,Y' format */
 		tmp = strchr(obj->nfs_args, ',');
 		if (tmp != NULL) {
@@ -190,6 +229,20 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 		}
 
 	}
+
+	/* divide up the threads. Unless told otherwise, each 
+	   stage uses as many threads as requested overall, but a 
+	   GPU build supports only a few stage 1 threads. When 
+	   stage 1 and stage 2 both run, their thread pools run 
+	   at the same time */
+
+	if (stage1_threads == 0)
+		stage1_threads = MAX(1, obj->num_threads);
+#ifdef HAVE_CUDA
+	stage1_threads = MIN(stage1_threads, POLY_STAGE1_MAX_GPU_THREADS);
+#endif
+	if (stage2_threads == 0)
+		stage2_threads = MAX(1, obj->num_threads);
 
 	/* set up stage 1 */
 
@@ -204,17 +257,17 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 
 		if (obj->flags & MSIEVE_FLAG_NFS_POLYSIZE) {
 			poly_stage1_init(&stage1_data, 
-					stage1_callback, &sizeopt_data);
+					stage1_callback, &stage2_data);
 		}
 		else {
 			sprintf(buf, "%s.m", obj->savefile.name);
-			stage1_outfile = fopen(buf, "a");
-			if (stage1_outfile == NULL) {
+			locked_file_open(&stage1_outfile, buf, "a");
+			if (stage1_outfile.fp == NULL) {
 				printf("error: cannot open poly1 file\n");
 				exit(-1);
 			}
 			poly_stage1_init(&stage1_data, stage1_callback_log, 
-					stage1_outfile);
+					&stage1_outfile);
 		}
 
 		/* fill stage 1 data */
@@ -223,6 +276,7 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 		stage1_data.degree = degree;
 		stage1_data.norm_max = params->stage1_norm;
 		stage1_data.deadline = params->deadline;
+		stage1_data.num_threads = stage1_threads;
 
 		if (lower_limit != NULL)
 			gmp_sscanf(lower_limit, "%Zd",
@@ -255,32 +309,27 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 	if (obj->flags & MSIEVE_FLAG_NFS_POLYSIZE) {
 
 		/* if we're doing both size and root optimization, 
-		   every size opt hit in is immediately forwarded. For 
+		   stage 2 forwards every size opt hit internally. For 
 		   size optimization alone, all the hits are buffered
 		   to file first */
 
 		if (obj->flags & MSIEVE_FLAG_NFS_POLYROOT) {
-			sizeopt_callback_data.rootopt = &rootopt_data;
-			sizeopt_callback_data.rootopt_callback = &rootopt_callback_data;
-
-			poly_sizeopt_init(&sizeopt_data, 
-					sizeopt_callback, &sizeopt_callback_data);
+			poly_sizeopt_init(&sizeopt_data, degree, NULL, NULL);
 		}
 		else {
 			sprintf(buf, "%s.ms", obj->savefile.name);
-			sizeopt_outfile = fopen(buf, "a");
-			if (sizeopt_outfile == NULL) {
+			locked_file_open(&sizeopt_outfile, buf, "a");
+			if (sizeopt_outfile.fp == NULL) {
 				printf("error: cannot open sizeopt file\n");
 				exit(-1);
 			}
-			poly_sizeopt_init(&sizeopt_data, sizeopt_callback_log, 
-					sizeopt_outfile);
+			poly_sizeopt_init(&sizeopt_data, degree,
+					sizeopt_callback_log, &sizeopt_outfile);
 		}
 
 		/* fill size optimization data */
 
 		mpz_set(sizeopt_data.gmp_N, n);
-		sizeopt_data.degree = degree;
 		sizeopt_data.max_stage1_norm = params->stage1_norm;
 		sizeopt_data.max_sizeopt_norm = params->stage2_norm;
 	}
@@ -289,8 +338,8 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 
 	if (obj->flags & MSIEVE_FLAG_NFS_POLYROOT) {
 
-		poly_rootopt_init(&rootopt_data, obj, rootopt_callback, 
-				&rootopt_callback_data);
+		poly_rootopt_init(&rootopt_data, obj,
+				rootopt_callback, &rootopt_callback_data);
 
 		/* fill root optimization data */
 
@@ -321,23 +370,40 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 			printf("error: cannot open root opt file\n");
 			exit(-1);
 		}
+		mutex_init(&rootopt_callback_data.mutex);
 	}
 
+	if (obj->flags & MSIEVE_FLAG_NFS_POLY1) {
+		logprintf(obj, "polynomial stage 1 uses %u threads\n",
+				stage1_threads);
+	}
+	/* one thread pool runs all of stage 2 */
+
+	if (obj->flags & (MSIEVE_FLAG_NFS_POLYSIZE | 
+			  MSIEVE_FLAG_NFS_POLYROOT)) {
+		logprintf(obj, "polynomial stage 2 uses %u threads\n",
+				stage2_threads);
+
+		poly_stage2_init(&stage2_data, stage2_threads,
+			(obj->flags & MSIEVE_FLAG_NFS_POLYSIZE) ? 
+					&sizeopt_data : NULL,
+			(obj->flags & MSIEVE_FLAG_NFS_POLYROOT) ? 
+					&rootopt_data : NULL);
+	}
+
+
+	/* run the stages. Stage 2 work is queued for its thread 
+	   pool; afterwards, wait for queued work to finish unless 
+	   told to stop, then shut down the pool and only then 
+	   close the files it writes to */
 
 	if (obj->flags & MSIEVE_FLAG_NFS_POLY1) {
 
 		poly_stage1_run(obj, &stage1_data);
-
 		poly_stage1_free(&stage1_data);
-		if (obj->flags & MSIEVE_FLAG_NFS_POLYROOT) {
-			fclose(rootopt_callback_data.all_poly_file);
-			poly_sizeopt_free(&sizeopt_data);
-			poly_rootopt_free(&rootopt_data);
-		}
-		else if (obj->flags & MSIEVE_FLAG_NFS_POLYSIZE) {
-			fclose(sizeopt_outfile);
-			poly_sizeopt_free(&sizeopt_data);
-		}
+
+		if (!(obj->flags & MSIEVE_FLAG_NFS_POLYSIZE))
+			locked_file_close(&stage1_outfile);
 	}
 	else if (obj->flags & MSIEVE_FLAG_NFS_POLYSIZE) {
 		mpz_t ad, p, m;
@@ -347,20 +413,20 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 		mpz_init(m);
 
 		sprintf(buf, "%s.m", obj->savefile.name);
-		stage1_outfile = fopen(buf, "r");
-		if (stage1_outfile == NULL) {
+		infile = fopen(buf, "r");
+		if (infile == NULL) {
 			printf("error: cannot open sizeopt input file\n");
 			exit(-1);
 		}
 
 		while (1) {
-			if (fgets(buf, sizeof(buf), stage1_outfile) == NULL)
+			if (fgets(buf, sizeof(buf), infile) == NULL)
 				break;
 
 			if (gmp_sscanf(buf, "%Zd %Zd %Zd", ad, p, m) != 3)
 				continue;
 
-			poly_sizeopt_run(&sizeopt_data, ad, p, m);
+			poly_stage2_submit_sizeopt(&stage2_data, ad, p, m);
 			if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
 				break;
 		}
@@ -368,12 +434,7 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 		mpz_clear(ad);
 		mpz_clear(p);
 		mpz_clear(m);
-		fclose(stage1_outfile);
-		poly_sizeopt_free(&sizeopt_data);
-		if (obj->flags & MSIEVE_FLAG_NFS_POLYROOT) {
-			fclose(rootopt_callback_data.all_poly_file);
-			poly_rootopt_free(&rootopt_data);
-		}
+		fclose(infile);
 	}
 	else if (obj->flags & MSIEVE_FLAG_NFS_POLYROOT) {
 		uint32 i;
@@ -386,8 +447,8 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 			mpz_init(rat_coeffs[i]);
 
 		sprintf(buf, "%s.ms", obj->savefile.name);
-		sizeopt_outfile = fopen(buf, "r");
-		if (sizeopt_outfile == NULL) {
+		infile = fopen(buf, "r");
+		if (infile == NULL) {
 			printf("error: cannot open rootopt input file\n");
 			exit(-1);
 		}
@@ -399,7 +460,7 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 			/* this reading scheme is unintuitive but more
 			   resistant to corrupted input lines */
 
-			if (fgets(tmp, sizeof(buf), sizeopt_outfile) == NULL)
+			if (fgets(tmp, sizeof(buf), infile) == NULL)
 				break;
 
 			for (i = 0; i <= degree; i++) {
@@ -417,7 +478,8 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 
 			/* make later code figure out the initial poly score */
 
-			poly_rootopt_run(&rootopt_data, alg_coeffs, rat_coeffs, 0, 0);
+			poly_stage2_submit_rootopt(&stage2_data, alg_coeffs, 
+						rat_coeffs, 0, 0);
 			if (obj->flags & MSIEVE_FLAG_STOP_SIEVING)
 				break;
 		}
@@ -426,8 +488,27 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 			mpz_clear(alg_coeffs[i]);
 		for (i = 0; i <= 1; i++)
 			mpz_clear(rat_coeffs[i]);
-		fclose(sizeopt_outfile);
-		fclose(rootopt_callback_data.all_poly_file);
+		fclose(infile);
+	}
+
+	if (obj->flags & (MSIEVE_FLAG_NFS_POLYSIZE | 
+			  MSIEVE_FLAG_NFS_POLYROOT)) {
+		if (!(obj->flags & MSIEVE_FLAG_STOP_SIEVING))
+			poly_stage2_drain(&stage2_data);
+		poly_stage2_free(&stage2_data);
+	}
+
+	if (obj->flags & MSIEVE_FLAG_NFS_POLYSIZE) {
+		poly_sizeopt_free(&sizeopt_data);
+
+		if (!(obj->flags & MSIEVE_FLAG_NFS_POLYROOT))
+			locked_file_close(&sizeopt_outfile);
+	}
+
+	if (obj->flags & MSIEVE_FLAG_NFS_POLYROOT) {
 		poly_rootopt_free(&rootopt_data);
+
+		fclose(rootopt_callback_data.all_poly_file);
+		mutex_free(&rootopt_callback_data.mutex);
 	}
 }
