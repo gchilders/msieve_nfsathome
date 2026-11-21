@@ -256,13 +256,21 @@ limit assumes you are only using one computer to perform the search, which
 is increasingly inappropriate when you get to large numbers (more than
 ~140 digits). 
 
-If you have multiple computers to run the search, you will have to manually 
-split up the range of leading coefficients between them.  Note that when 
-the number to be factored is really large (say, 155 digits and up), the 
-search space is so huge that each coefficient in the range is broken up 
-into many pieces and only one piece, chosen randomly, is searched. This 
-lets you give multiple computers the same range of coefficients to search 
-and reasonably expect them to not duplicate each other's work.
+Each leading coefficient gets a share of the time limit, by default
+enough that each stage 1 thread searches about 10 coefficients before the
+limit is reached (see 'coeffs_per_thread' below). For a single coefficient,
+stage 1 starts at a randomly chosen special-q and works upward, wrapping
+around to the smallest special-q, until either every special-q has been
+searched or the coefficient's time runs out. When the number to be factored
+is large (say, 155 digits and up), the search space is so huge that the time
+runs out long before the special-q do, so multiple computers given the same
+range of coefficients (and different random seeds) can reasonably be
+expected not to duplicate each other's work.
+
+If you have multiple computers to run the search, you can also split up the
+range of leading coefficients between them manually, or give each one the
+argument 'job=I/N' for a different I from 1 to N, so that the N runs search
+disjoint parts of every coefficient's special-q range.
 
 By default, '-np' will run stage 1 and immediately run stages 2 and 3 on any
 hit that is found. It is also possible to run each stage by itself, and
@@ -331,12 +339,24 @@ are usable by the library:
    min_specialq=X  only use special-q of at least X in stage 1; the
                    range of the other factors of the leading rational
                    coefficient shrinks to compensate, so that stage 1
-                   works on more but smaller collision problems
+                   works on more but smaller collision problems. By
+                   default the size of special-q is chosen
+                   automatically, by short trial searches at the start
+                   of stage 1, and this option overrides that choice;
+                   min_specialq=1 uses the smallest special-q possible
    stage2_norm=X   the maximum norm value for -nps and -npr
    min_evalue=X    the minimum E-value score of saved polyomials
    poly_deadline=X stop searching after X seconds of stage 1 CPU time,
                    summed over all stage 1 threads (0 means search
                    forever)
+   coeffs_per_thread=X  give each leading coefficient in stage 1 a
+                   time limit of (poly_deadline / (stage 1 threads *
+                   X)), so that each thread searches about X
+                   coefficients (default 10)
+   job=I/N         for each leading coefficient, search only the
+                   I-th of N equal parts of the special-q range, for
+                   1 <= I <= N; N runs with different I then never
+                   duplicate each other's stage 1 work
    stage1_threads=X  use X threads for -np1 (default: the number of
                    threads given by '-t'; at most 4 when stage 1 uses
                    a graphics card)

@@ -251,14 +251,117 @@ typedef struct {
 	mutex_t elapsed_mutex;
 
 	double min_specialq;  /* from 'min_specialq=', or 0 */
+
+	/* nonzero if the size of special-q is chosen automatically,
+	   which happens unless min_specialq is given. One thread 
+	   does the tuning, on its first coefficient, while the 
+	   others search at the default size; they switch to the
+	   chosen size as soon as it is available. p_scale is the
+	   scale applied to the largest p allowed by the coefficient
+	   bound, valid once tune_state is TUNE_DONE */
+
+	uint32 auto_specialq;
+
+	/* the fewest roots a special-q may have. Special-q with 
+	   more roots spread the cost of their modular inverses 
+	   over more searches, but for small inputs the range of
+	   special-q runs out, and then special-q with fewer roots
+	   still add hits */
+
+	uint32 q_min_roots;
+
+	volatile uint32 tune_state;
+	double p_scale;
+	mutex_t tune_mutex;
+
+	/* each leading coefficient gets a share of the deadline,
+	   so that each thread visits about coeffs_per_thread
+	   coefficients ('coeffs_per_thread=', default 10) */
+
+	uint32 coeffs_per_thread;
+
+	/* 'job=i/n' restricts the special-q of every leading
+	   coefficient to the i-th of n equal parts of the range,
+	   so that n runs search disjoint special-q. By default
+	   job_index = 0 and job_count = 1 */
+
+	uint32 job_index;
+	uint32 job_count;
 } stage1_sieve_data_t;
 
 typedef struct {
 	msieve_obj *obj;
 	poly_coeff_t *c;
 	stage1_sieve_data_t *d;
-	uint32 coeff_deadline;
+	double coeff_deadline; /* CPU seconds, or 0 for none */
+
+	/* time already spent on this coefficient, by trials or by
+	   a search ended early; the drivers add their own time, and
+	   stop when the total passes coeff_deadline */
+
+	double coeff_used;
+
+	/* nonzero if a search at the default size of special-q
+	   should end once the automatic choice is available */
+
+	uint32 stop_when_tuned;
+	uint32 stopped_for_tuning;
+
+	uint32 is_tuner;  /* nonzero for the task that tunes */
 } task_data_t;
+
+#define TUNE_NONE 0
+#define TUNE_RUNNING 1
+#define TUNE_DONE 2
+
+/* nonzero if a search at the default size should end */
+
+#define STOP_FOR_TUNING(task) ((task)->stop_when_tuned && \
+			(task)->d->tune_state == TUNE_DONE && \
+			(task)->d->p_scale < 1)
+
+/* a model of the collision search yield. For a sieve of size S,
+   each root of p contributes about S / p^2 entries, so a pair of
+   roots of p1 and p2 collides about S / (p1*p2)^2 times for each
+   special-q root, and handle_collision accepts a collision with 
+   probability min(1, 2*W / S), where W = (coeff_max / m0) * 
+   (p1*p2)^2 is its acceptance window. The roots are counted in
+   bins of log(p) */
+
+#define YIELD_BINS 256
+
+typedef struct {
+	double log_p_min;
+	double log_p_max;
+	double count[YIELD_BINS];
+} stage1_yield_t;
+
+void stage1_yield_init(stage1_yield_t *y, uint32 p_min, uint32 p_max);
+void stage1_yield_add(stage1_yield_t *y, uint32 p, uint32 num_roots);
+
+/* compute the expected number of entries in each collision
+   search array, and the expected number of accepted collisions
+   for each special-q root */
+
+void stage1_yield_finish(stage1_yield_t *y, poly_coeff_t *c,
+			uint64 sieve_size, double *entries, 
+			double *collisions);
+
+/* a short trial search, used to choose the size of special-q.
+   The trial stops once it has run for time_limit seconds (and at 
+   least two batches of special-q), not counting the time to set 
+   up the p arrays, and is skipped if the arrays would have fewer 
+   than MIN_TRIAL_ENTRIES entries */
+
+#define MIN_TRIAL_ENTRIES 256
+
+typedef struct {
+	double time_limit;
+	double elapsed;
+	uint64 num_qroots;
+	double entries;
+	double collisions;
+} stage1_trial_t;
 
 /* GPU-specific */
 void * gpu_sieve_data_init(msieve_obj * obj, uint32 num_threads);
@@ -267,20 +370,26 @@ void gpu_thread_data_init(void *data, int threadid);
 void gpu_thread_data_free(void *data, int threadid);
 void stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 			uint64 special_q_min, uint64 special_q_max, 
-			uint32 p_min, uint32 p_max);
+			uint64 special_q_start,
+			uint32 p_min, uint32 p_max,
+			stage1_trial_t *trial);
 
 /* CPU-specific */
 void cpu_thread_data_init(void *data, int threadid);
 void cpu_thread_data_free(void *data, int threadid);
 void stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 			uint64 special_q_min, uint64 special_q_max, 
-			uint32 p_min, uint32 p_max);
+			uint64 special_q_start,
+			uint32 p_min, uint32 p_max,
+			stage1_trial_t *trial);
 
 /* 128-bit integers */
 
 typedef struct {
 	uint32 w[4];
 } uint128;
+
+uint64 stage1_sieve_size(poly_coeff_t *c, uint32 p_min, uint32 p_max);
 
 /* add elapsed CPU seconds of one thread to the shared total;
    returns nonzero if the search deadline has passed, after 

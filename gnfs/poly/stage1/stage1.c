@@ -96,8 +96,7 @@ handle_collision(task_data_t *task,
 		uint128 special_q_root, int64 res)
 {
 	/* the proposed rational coefficient is p*special_q;
-	   p and special_q must be coprime. The 'trivial
-	   special q' has special_q = 1 and special_q_root = 0 */
+	   p and special_q must be coprime */
 
 	poly_coeff_t *c = task->c;
 	uint64_2gmp(p, c->p);
@@ -171,6 +170,115 @@ handle_collision(task_data_t *task,
 
 	task->d->poly->callback(c->high_coeff, c->p, c->m,
 				task->d->poly->callback_data);
+}
+
+/*------------------------------------------------------------------------*/
+uint64
+stage1_sieve_size(poly_coeff_t *c, uint32 p_min, uint32 p_max)
+{
+	/* A collision at sieve offset res (measured from the
+	   middle of the sieve) gives a correction to trans_m0 of
+	   about res * q^2, and handle_collision only accepts it 
+	   when the correction is below (coeff_max / m0) * P^2, 
+	   where P = p1 * p2 * q. So q cancels, and a collision is
+	   only useful when |res| is below (coeff_max / m0) * 
+	   (p1 * p2)^2, which ranges from (coeff_max / m0) * 
+	   p_min^4 to (coeff_max / m0) * p_max^4.
+
+	   When p is as large as the coefficient bound allows,
+	   even the smallest of these windows is about the size of
+	   p_max^2, the smallest sieve that gives every p at least
+	   one entry. For smaller p (e.g. when min_specialq is 
+	   large) the windows are much smaller than p_max^2, and 
+	   sieving all of p_max^2 finds mostly collisions that will 
+	   be rejected, so only sieve a window. Roots of p with p^2
+	   larger than the sieve then sometimes have no entry.
+
+	   Sizing the sieve for the smallest window loses most of 
+	   the collisions that the larger pairs of p would allow,
+	   while sizing it for the largest window makes the 
+	   collision search do much more work. Experiments found
+	   the window for the middle of the range of p1 * p2, 
+	   that is p_min * p_max, to work best */
+
+	double pp = (double)p_min * p_max;
+	double window = 2 * c->coeff_max / c->m0 * pp * pp;
+
+	/* round up to an even number; rounding down would make
+	   sieve_size smaller than p_max^2 when the latter is odd,
+	   so that a p equal to p_max would have no room in the
+	   sieve */
+
+	uint64 sieve_size = ((uint64)p_max * p_max + 1) & (uint64)(~1);
+
+	if (window < sieve_size)
+		sieve_size = ((uint64)window + 1) & (uint64)(~1);
+
+	return MAX(sieve_size, 2);
+}
+
+/*------------------------------------------------------------------------*/
+void
+stage1_yield_init(stage1_yield_t *y, uint32 p_min, uint32 p_max)
+{
+	memset(y, 0, sizeof(stage1_yield_t));
+	y->log_p_min = log(MAX(p_min, 1) * 0.999);
+	y->log_p_max = log(MAX(p_max, 1) * 1.001);
+}
+
+/*------------------------------------------------------------------------*/
+void
+stage1_yield_add(stage1_yield_t *y, uint32 p, uint32 num_roots)
+{
+	int32 b = (int32)(YIELD_BINS * (log(p) - y->log_p_min) /
+				(y->log_p_max - y->log_p_min));
+
+	b = MAX(0, MIN(YIELD_BINS - 1, b));
+	y->count[b] += num_roots;
+}
+
+/*------------------------------------------------------------------------*/
+void
+stage1_yield_finish(stage1_yield_t *y, poly_coeff_t *c,
+			uint64 sieve_size, double *entries, 
+			double *collisions)
+{
+	/* each bin stands for p at the middle of the bin; then
+	   sum over all pairs of bins, including pairs of roots 
+	   within the same bin */
+
+	uint32 i, j;
+	double n[YIELD_BINS];
+	double p[YIELD_BINS];
+	double S = (double)sieve_size;
+	double k = c->coeff_max / c->m0;
+	double step = (y->log_p_max - y->log_p_min) / YIELD_BINS;
+	double e = 0;
+	double sum = 0;
+
+	for (i = 0; i < YIELD_BINS; i++) {
+		p[i] = exp(y->log_p_min + (i + 0.5) * step);
+		n[i] = y->count[i] * S / (p[i] * p[i]);
+		e += n[i];
+	}
+
+	for (i = 0; i < YIELD_BINS; i++) {
+		if (n[i] == 0)
+			continue;
+
+		for (j = i; j < YIELD_BINS; j++) {
+			double pp = p[i] * p[j];
+			double pairs = n[i] * n[j];
+
+			if (j == i)
+				pairs *= 0.5;
+
+			sum += pairs / S * MIN(1.0, 2 * k * pp * pp / S);
+		}
+	}
+
+	*entries = e;
+	*collisions = sum;
 }
 
 /*------------------------------------------------------------------------*/
@@ -468,6 +576,51 @@ stage1_sieve_data_init(stage1_sieve_data_t *d,
 					d->min_specialq);
 		}
 	}
+	d->auto_specialq = (d->min_specialq == 0);
+
+	/* special-q need as many roots as the degree, except 
+	   for inputs that are small for their degree */
+
+	{
+		uint32 digits = mpz_sizeinbase(poly->N, 10);
+		uint32 degree = poly->degree;
+
+		d->q_min_roots = degree;
+		if ((degree == 4 && digits < 100) ||
+		    (degree == 5 && digits < 110))
+			d->q_min_roots = 1;
+	}
+	d->tune_state = TUNE_NONE;
+	d->p_scale = 1;
+	mutex_init(&d->tune_mutex);
+
+	d->coeffs_per_thread = 10;
+	d->job_index = 0;
+	d->job_count = 1;
+	if (obj->nfs_args != NULL) {
+		const char *tmp = strstr(obj->nfs_args, "coeffs_per_thread=");
+
+		if (tmp != NULL) {
+			d->coeffs_per_thread = MAX(1, strtoul(tmp + 18, 
+							NULL, 10));
+		}
+
+		tmp = strstr(obj->nfs_args, "job=");
+		if (tmp != NULL) {
+			uint32 i, n;
+
+			if (sscanf(tmp + 4, "%u/%u", &i, &n) == 2 &&
+			    n > 0 && i >= 1 && i <= n) {
+				d->job_index = i - 1;
+				d->job_count = n;
+				logprintf(obj, "stage 1 job %u of %u\n", i, n);
+			}
+			else {
+				logprintf(obj, "warning: ignoring job=; "
+					"expected job=i/n with 1 <= i <= n\n");
+			}
+		}
+	}
 
 	/* we allocate a thread pool with the number of threads
 	   the caller chose, where each thread deals with a single
@@ -517,6 +670,7 @@ void stage1_sieve_data_free(stage1_sieve_data_t *d)
 
 	threadpool_free(d->stage1_threadpool);
 	mutex_free(&d->elapsed_mutex);
+	mutex_free(&d->tune_mutex);
 
 	for (i = 0; i < d->num_threads; i++) {
 		sieve_fb_free(d->threads[i].sieve_p_fb);
@@ -531,17 +685,206 @@ void stage1_sieve_data_free(stage1_sieve_data_t *d)
 
 /*------------------------------------------------------------------------*/
 static void
-search_coeff_core(task_data_t * task, uint32 threadid)
+search_coeff_range(task_data_t *task, uint32 threadid, 
+			uint32 p_max, double min_specialq,
+			stage1_trial_t *trial)
 {
+	/* search the current coefficient with p up to p_max and
+	   special-q of at least min_specialq */
+
 	msieve_obj *obj = task->obj;
 	poly_coeff_t *c = task->c;
 	stage1_sieve_data_t *d = task->d;
 	uint32 degree = d->poly->degree;
-	uint32 num_pieces;
-	uint32 p_min, p_max;
-	uint64 special_q_min, special_q_max;
-	uint64 special_q_min2, special_q_max2;
+	uint32 p_min;
+	uint64 special_q_min, special_q_max, special_q_start;
 	uint32 special_q_fb_max;
+
+	p_min = MAX(1, p_max / P_SCALE);
+
+	special_q_max = MIN(MAX_SPECIAL_Q, 
+			    c->p_size_max / p_min / p_min);
+	special_q_max = MAX(special_q_max, 1);
+	special_q_min = MAX(1, MIN(min_specialq, special_q_max));
+
+	/* set up the special q factory; special-q may have 
+	   arbitrary factors, but many small factors are 
+	   preferred since that will allow for many more roots
+	   per special q, so we choose the factors to be as 
+	   small as possible */
+
+	special_q_fb_max = MIN(200000, special_q_max);
+	sieve_fb_init(d->threads[threadid].sieve_q_fb, c,
+			2, special_q_fb_max,
+			1, degree,
+			1);
+
+	/* because special-q can have any factors, we require that
+	   the progressions we generate use p that have somewhat
+	   large factors. This minimizes the chance that a given
+	   special-q has factors in common with many progressions
+	   in the set */
+
+	sieve_fb_init(d->threads[threadid].sieve_p_fb, c, 
+			100, 5000,
+			1, degree,
+		       	0);
+
+	/* if this is one of several coordinated jobs, restrict
+	   the special-q to this job's part of the range */
+
+	if (d->job_count > 1) {
+		uint64 len = (special_q_max - special_q_min + 1) / 
+				d->job_count;
+
+		if (len > 0) {
+			special_q_min += d->job_index * len;
+			if (d->job_index < d->job_count - 1)
+				special_q_max = special_q_min + len - 1;
+		}
+		else if (d->job_index > 0) {
+			/* too few special-q to split; the first
+			   job searches them all */
+
+			return;
+		}
+	}
+
+	/* the search starts at a random special-q and works
+	   upward, wrapping around to special_q_min after reaching
+	   special_q_max, until either the whole range is searched
+	   or the time for this coefficient runs out. For large
+	   problems the time runs out long before the range does,
+	   so that independent runs on the same leading coefficient
+	   (with different random seeds) will rarely overlap */
+
+	special_q_start = special_q_min;
+	if (special_q_max > special_q_min) {
+		uint64 r = (uint64)get_rand(&obj->seed1, &obj->seed2) << 32 |
+				get_rand(&obj->seed1, &obj->seed2);
+
+		special_q_start += r % (special_q_max - special_q_min + 1);
+	}
+
+	gmp_printf("coeff %Zd specialq %" PRIu64 " - %" PRIu64 
+			" start %" PRIu64 " p %u - %u%s\n",
+			c->high_coeff,
+			special_q_min, special_q_max, special_q_start,
+			p_min, p_max, trial ? " (trial)" : "");
+
+#ifdef HAVE_CUDA
+	stage1_specialq_gpu(task, threadid,
+			special_q_min, special_q_max, special_q_start,
+			p_min, p_max, trial);
+#else
+	stage1_specialq_cpu(task, threadid,
+			special_q_min, special_q_max, special_q_start,
+			p_min, p_max, trial);
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+/* parameters for choosing the size of special-q automatically */
+
+#define AUTO_MAX_STEPS 12     /* candidates, each p_max / sqrt(2) */
+#define AUTO_TRIAL_TIME 1.0   /* seconds of search per candidate */
+#define AUTO_STOP_FRAC 0.7    /* stop below this fraction of the best */
+#define AUTO_KEEP_FRAC 0.9    /* choose among those above this */
+
+static double
+choose_p_scale(task_data_t *task, uint32 threadid, uint32 p_max0)
+{
+	/* Making p smaller lets special-q be larger, so that the 
+	   collision search works on more but smaller arrays. Each
+	   array is cheaper and has fewer entries, and the
+	   acceptance window of handle_collision shrinks with p; the
+	   best balance depends on the input and on the hardware.
+	   So try a sequence of smaller p_max on the current 
+	   coefficient, predict the number of hits per special-q 
+	   root with the yield model (stage1_yield_finish) and 
+	   measure the time per special-q root with a short trial
+	   search, until the predicted rate of hits has clearly 
+	   passed its peak. 
+
+	   The rate is flat near its peak, while the share of hits
+	   whose third coefficient is well under the bound is
+	   about the same for every candidate that uses a 
+	   window-sized sieve, so choose the smallest p among the
+	   candidates whose rate is within AUTO_KEEP_FRAC of the 
+	   best. Hits found by the trials are kept as usual */
+
+	msieve_obj *obj = task->obj;
+	poly_coeff_t *c = task->c;
+	stage1_sieve_data_t *d = task->d;
+	double rate[AUTO_MAX_STEPS];
+	double best = 0;
+	uint32 i, num_steps;
+
+	for (i = 0; i < AUTO_MAX_STEPS; i++) {
+		stage1_trial_t trial;
+		double f = pow(0.5, 0.5 * i);
+		uint32 p_max = MAX(1, p_max0 * f);
+		double min_specialq = 1;
+
+		if (p_max / P_SCALE < 100)
+			break;
+
+		if (i > 0)
+			min_specialq = c->p_size_max / ((double)p_max * p_max);
+
+		memset(&trial, 0, sizeof(trial));
+		trial.time_limit = AUTO_TRIAL_TIME;
+		search_coeff_range(task, threadid, p_max, 
+				min_specialq, &trial);
+
+		if ((obj->flags & MSIEVE_FLAG_STOP_SIEVING) ||
+		    d->deadline_hit)
+			break;
+
+		if (trial.num_qroots == 0 || trial.elapsed <= 0)
+			break;
+
+		rate[i] = trial.collisions * trial.num_qroots / 
+				trial.elapsed;
+
+		logprintf(obj, "p scale %.3f: p %u - %u, %.0f entries, "
+				"%.2e hits per special-q root, %.1f us per "
+				"root, %.1f hits/s expected\n",
+				f, (uint32)MAX(1, p_max / P_SCALE), p_max,
+				trial.entries, trial.collisions,
+				1e6 * trial.elapsed / trial.num_qroots,
+				rate[i]);
+
+		if (rate[i] > best) {
+			best = rate[i];
+		}
+		else if (rate[i] < AUTO_STOP_FRAC * best) {
+			i++;
+			break;
+		}
+	}
+	num_steps = i;
+
+	if (best == 0) {
+		logprintf(obj, "collision search arrays are too small "
+				"to tune; using the default special-q\n");
+		return 1.0;
+	}
+
+	for (i = num_steps; i > 0; i--) {
+		if (rate[i - 1] >= AUTO_KEEP_FRAC * best)
+			break;
+	}
+
+	logprintf(obj, "chose p scale %.3f\n", pow(0.5, 0.5 * (i - 1)));
+	return pow(0.5, 0.5 * (i - 1));
+}
+
+/*------------------------------------------------------------------------*/
+static uint32
+default_p_max(poly_coeff_t *c)
+{
+	uint32 p_max;
 
 	/* Kleinjung shows that the third-to-largest algebraic
 	   polynomial coefficient is of size approximately
@@ -572,82 +915,93 @@ search_coeff_core(task_data_t * task, uint32 threadid)
 	p_max = MIN(MAX_P, sqrt(c->p_size_max));
 	p_max = MIN(p_max, P_SCALE * P_SCALE *
 			sqrt(0.5 * c->m0 / c->coeff_max));
+	return p_max;
+}
+
+/*------------------------------------------------------------------------*/
+static void
+search_coeff_core(task_data_t * task, uint32 threadid)
+{
+	poly_coeff_t *c = task->c;
+	stage1_sieve_data_t *d = task->d;
+	uint32 p_max = default_p_max(c);
+
 	/* if special-q must be at least min_specialq, then 
 	   P = p1*p2*q staying below p_size_max means that p can 
 	   be no larger than sqrt(p_size_max / min_specialq). The
-	   collision search then works on more, smaller arrays */
+	   collision search then works on more, smaller arrays.
+	   Unless min_specialq is given, the size of p is chosen
+	   automatically */
 
 	if (d->min_specialq > 1) {
 		p_max = MIN(p_max, sqrt(c->p_size_max / d->min_specialq));
 		p_max = MAX(p_max, 1);
-	}
-	p_min = MAX(1, p_max / P_SCALE);
-
-	special_q_max = MIN(MAX_SPECIAL_Q, 
-			    c->p_size_max / p_min / p_min);
-	special_q_max = MAX(special_q_max, 1);
-	special_q_min = MAX(1, MIN(d->min_specialq, special_q_max));
-
-	/* set up the special q factory; special-q may have 
-	   arbitrary factors, but many small factors are 
-	   preferred since that will allow for many more roots
-	   per special q, so we choose the factors to be as 
-	   small as possible */
-
-	special_q_fb_max = MIN(200000, special_q_max);
-	sieve_fb_init(d->threads[threadid].sieve_q_fb, c,
-			2, special_q_fb_max,
-			1, degree,
-			1);
-
-	/* because special-q can have any factors, we require that
-	   the progressions we generate use p that have somewhat
-	   large factors. This minimizes the chance that a given
-	   special-q has factors in common with many progressions
-	   in the set */
-
-	sieve_fb_init(d->threads[threadid].sieve_p_fb, c, 
-			100, 5000,
-			1, degree,
-		       	0);
-
-	/* large search problems can be randomized so that
-	   multiple runs over the same range of leading
-	   a_d will likely generate different results */
-
-	num_pieces = 1;
-	if (special_q_max - special_q_min > 500000)
-		num_pieces = MIN(200, (double)special_q_max * p_max
-				/ log(special_q_max) / log(p_max)
-				/ 3e10);
-
-	if (num_pieces > 51) { /* randomize the special_q range */
-		uint64 piece_length = (special_q_max - special_q_min)
-				/ num_pieces;
-		uint32 piece = get_rand(&obj->seed1, &obj->seed2)
-				% num_pieces;
-		special_q_min2 = special_q_min + piece * piece_length;
-		special_q_max2 = special_q_min2 + piece_length;
-	}
-	else {
-		special_q_min2 = special_q_min;
-		special_q_max2 = special_q_max;
+		search_coeff_range(task, threadid, p_max, 
+				d->min_specialq, NULL);
+		return;
 	}
 
-	gmp_printf("coeff %Zd specialq %" PRId64 " - %" PRId64 " p %u - %u\n",
-			c->high_coeff,
-			special_q_min2, special_q_max2,
-			p_min, p_max);
+	if (!d->auto_specialq) {
+		search_coeff_range(task, threadid, p_max, 1, NULL);
+		return;
+	}
 
-#ifdef HAVE_CUDA
-	stage1_specialq_gpu(task, threadid,
-			special_q_min2, special_q_max2, 
-			p_min, p_max);
-#else
-	stage1_specialq_cpu(task, threadid,
-			special_q_min2, special_q_max2, 
-			p_min, p_max);
-#endif
+	/* a tuner task chooses the size of p; until it finishes,
+	   search at the default size, then switch to the chosen
+	   size, keeping this coefficient's remaining time */
+
+	while (1) {
+		uint32 state;
+		double scale;
+
+		mutex_lock(&d->tune_mutex);
+		state = d->tune_state;
+		scale = d->p_scale;
+		mutex_unlock(&d->tune_mutex);
+
+		if ((task->obj->flags & MSIEVE_FLAG_STOP_SIEVING) ||
+		    d->deadline_hit)
+			return;
+
+		if (state == TUNE_DONE) {
+			double min_specialq = 1;
+			uint32 p_max2 = p_max;
+
+			if (scale < 1) {
+				p_max2 = MAX(1, p_max * scale);
+				min_specialq = c->p_size_max / 
+						((double)p_max2 * p_max2);
+			}
+			task->stop_when_tuned = 0;
+			search_coeff_range(task, threadid, p_max2, 
+					min_specialq, NULL);
+			return;
+		}
+
+		task->stop_when_tuned = 1;
+		task->stopped_for_tuning = 0;
+		search_coeff_range(task, threadid, p_max, 1, NULL);
+
+		if (!task->stopped_for_tuning)
+			return;
+	}
+}
+
+/*------------------------------------------------------------------------*/
+static void
+tune_core(task_data_t * task, uint32 threadid)
+{
+	/* choose the size of p, using trial searches on the
+	   coefficient of this task, and publish the choice */
+
+	stage1_sieve_data_t *d = task->d;
+	double scale = choose_p_scale(task, threadid, 
+					default_p_max(task->c));
+
+	mutex_lock(&d->tune_mutex);
+	d->p_scale = scale;
+	d->tune_state = TUNE_DONE;
+	mutex_unlock(&d->tune_mutex);
 }
 
 /*------------------------------------------------------------------------*/
@@ -669,20 +1023,26 @@ task_data_run(void *data, int threadid)
 	task_data_t *task = (task_data_t *)data;
 
 	/* coefficients still queued when the deadline
-	   passes are skipped */
+	   passes, or after an interrupt, are skipped */
 
-	if (task->d->deadline_hit)
+	if (task->d->deadline_hit ||
+	    (task->obj->flags & MSIEVE_FLAG_STOP_SIEVING))
 		return;
 
-	search_coeff_core(task, threadid);
+	if (task->is_tuner)
+		tune_core(task, threadid);
+	else
+		search_coeff_core(task, threadid);
 }
 
 static void search_coeff_async(stage1_sieve_data_t * d,
-			poly_coeff_t *c, double coeff_deadline)
+			poly_coeff_t *c, double coeff_deadline,
+			uint32 is_tuner)
 {
 	/* submit a leading coefficient asynchronously to the
-	   thread pool; we copy the coefficient so the input
-	   one can be overwritten by calling code */
+	   thread pool, either to search it or to tune the size
+	   of special-q with it; we copy the coefficient so the 
+	   input one can be overwritten by calling code */
 
 	task_control_t task_control;
 	task_data_t *task_data = (task_data_t *)xmalloc(sizeof(task_data_t));
@@ -694,6 +1054,10 @@ static void search_coeff_async(stage1_sieve_data_t * d,
 	task_data->c = c2;
 	task_data->d = d;
 	task_data->coeff_deadline = coeff_deadline;
+	task_data->coeff_used = 0;
+	task_data->stop_when_tuned = 0;
+	task_data->stopped_for_tuning = 0;
+	task_data->is_tuner = is_tuner;
 
 	task_control.init = NULL;
 	task_control.run = task_data_run;
@@ -712,7 +1076,20 @@ search_coeffs(stage1_sieve_data_t *d)
 	poly_search_t *poly = d->poly;
 	poly_coeff_t *c = poly_coeff_init();
 
-	deadline_per_coeff = 8640000;
+	/* give each leading coefficient a share of the overall
+	   deadline, so that each thread searches about 
+	   coeffs_per_thread coefficients before the deadline 
+	   passes. Without this, large problems would spend the 
+	   entire search on the first few coefficients */
+
+	deadline_per_coeff = 0;
+	if (d->deadline > 0) {
+		deadline_per_coeff = d->deadline / 
+				(d->num_threads * d->coeffs_per_thread);
+		logprintf(d->obj, "time limit per coefficient: "
+				"%.2f CPU-hours\n", 
+				deadline_per_coeff / 3600);
+	}
 
 	/* set up lower limit on a_d */
 
@@ -743,7 +1120,17 @@ search_coeffs(stage1_sieve_data_t *d)
 		   by the worker threads, which stop as soon as their 
 		   shared CPU time passes it */
 
-		search_coeff_async(d, c, deadline_per_coeff);
+		/* if special-q are sized automatically, the first
+		   task is a tuner using the first coefficient; it
+		   starts before any search, since the thread pool 
+		   runs tasks in order */
+
+		if (d->auto_specialq && d->tune_state == TUNE_NONE) {
+			d->tune_state = TUNE_RUNNING;
+			search_coeff_async(d, c, deadline_per_coeff, 1);
+		}
+
+		search_coeff_async(d, c, deadline_per_coeff, 0);
 
 		if (d->obj->flags & MSIEVE_FLAG_STOP_SIEVING)
 			break;

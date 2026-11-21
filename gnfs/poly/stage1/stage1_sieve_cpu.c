@@ -72,6 +72,7 @@ typedef struct {
 	uint64 mont_t;
 	uint64 mont_w;
 	uint64 mont_r;
+	uint64 mont_r1;
 	uint64 pp;
 	uint64 ss_mod_pp;
 	uint64 roots[MAX_ROOTS];
@@ -80,7 +81,7 @@ typedef struct {
 /* the number of uint64 sized elements
    preceding hash_list_t roots in the above structure */
 
-#define P_PACKED_HEADER_WORDS 6
+#define P_PACKED_HEADER_WORDS 7
 
 /* structure for a collection of the above structures. The
    storage is in compressed format, where unused roots in the
@@ -167,8 +168,9 @@ store_p_packed(uint64 p, uint32 num_roots, mpz_t *roots, void *extra)
 	curr->pp = pp;
 	curr->mont_w = montmul64_w(pp);
 
-	/* form 2^128 mod pp and 2^192 mod pp */
+	/* form 2^64 mod pp, 2^128 mod pp and 2^192 mod pp */
 	t = -pp % pp;
+	curr->mont_r1 = t;
 	curr->mont_r = mp_modmul_2(t, t, pp);
 	curr->mont_t = mp_modmul_2(curr->mont_r, t, pp);
 
@@ -985,49 +987,6 @@ collision_search(task_data_t *task, uint32 threadid, uint32 key_bits)
 
 /*------------------------------------------------------------------------*/
 static SHOW_PROF void
-special_q_trivial(task_data_t *task, uint32 threadid, uint32 key_bits)
-{
-	uint32 i, j;
-	stage1_sieve_data_t *d = task->d;
-	stage1_sieve_thread_data_t *t = d->threads + threadid;
-	cpu_thread_data_t *td = (cpu_thread_data_t *)t->hw_thread_data;
-	p_packed_var_t *p_array = &td->p_array;
-	uint32 num_entries = p_array->num_p;
-	uint64 sieve_size = p_array->sieve_size;
-	p_packed_t *tmp = p_array->packed_array;
-	uint32 num_sort = 0;
-	uint32 num_sort_alloc = td->num_sort_alloc;
-
-	for (i = 0; i < num_entries; i++) {
-		uint32 p = tmp->p;
-		uint64 pp = tmp->pp;
-		uint32 num_roots = tmp->num_roots;
-
-		for (j = 0; j < num_roots; j++) {
-			uint64 proot = tmp->roots[j];
-
-			proot = mp_modsub_2(proot, tmp->ss_mod_pp, pp);
-
-			if (num_sort + 100 >= num_sort_alloc) {
-				num_sort_alloc = 3 * num_sort_alloc / 2;
-				grow_sort(td, num_sort_alloc);
-			}
-			while (proot < sieve_size) {
-				td->sort_key[num_sort] = proot;
-				td->sort_data[num_sort] = p;
-				num_sort++;
-				proot += pp;
-			}
-		}
-
-		tmp = p_packed_next(tmp);
-	}
-	td->num_sort = num_sort;
-	collision_search(task, threadid, key_bits);
-}
-
-/*------------------------------------------------------------------------*/
-static SHOW_PROF void
 special_q_nontrivial(task_data_t *task, uint32 threadid,
 		     uint64 *inv_array, uint32 key_bits)
 {
@@ -1095,6 +1054,18 @@ special_q_nontrivial(task_data_t *task, uint32 threadid,
 }
 
 /*------------------------------------------------------------------------*/
+static INLINE uint64
+reduce_pp(uint64 q, uint64 pp, uint64 pp_r1, uint64 pp_w)
+{
+	/* q mod pp without a division: pp_r1 is 2^64 mod pp, 
+	   so a single Montgomery multiply gives q mod pp */
+
+	if (q < pp)
+		return q;
+	return montmul64(q, pp_r1, pp, pp_w);
+}
+
+/*------------------------------------------------------------------------*/
 static SHOW_PROF void
 batch_invert(p_packed_var_t * p_array, q_packed_var_t * q_array,
 		uint64 * invtable)
@@ -1117,39 +1088,69 @@ batch_invert(p_packed_var_t * p_array, q_packed_var_t * q_array,
 		uint32 p = p_ptr->p;
 		uint64 pp = p_ptr->pp;
 		uint64 pp_r = p_ptr->mont_r;
+		uint64 pp_r1 = p_ptr->mont_r1;
 		uint64 pp_w = p_ptr->mont_w;
 		uint64 invprod = 0;
 		q_packed_t * q_ptr = q_array->packed_array;
 		uint64 * inv_ptr = invtable + (num_q - 1) * num_p;
 		uint32 first = 0;
 
+		/* save each q and accumulate the product without 
+		   converting to Montgomery form. This means invprod
+		   is scaled by an increasing negative power of 2.
+		   The Montgomery multiplies accept any q < 2^64 once
+		   invprod is less than p^2, but invprod starts as 
+		   the first q, and mp_modinv_2 below needs its input
+		   to be less than p^2; with small p the special-q 
+		   can exceed p^2, so the first q is reduced. Every q
+		   is assumed coprime to p, which is almost always
+		   true */
+
 		for (j = 0; j < num_q; j++, q_ptr = q_packed_next(q_ptr)) {
 
 			uint64 q = q_ptr->q;
 
-			/* current p and current q must be coprime */
+			qsave[j] = q;
+			if (j == 0)
+				invprod = reduce_pp(q, pp, pp_r1, pp_w);
+			else
+				invprod = montmul64(invprod, q, pp, pp_w);
+			invlist[j] = invprod;
+		}
 
-			uint32 qmodp = (q >> 32) ? mp_mod64(q, p) :
-						(uint32)q % p;
-			if (mp_gcd_1(qmodp, p) != 1) {
-				qsave[j] = 0;
-			}
-			else {
-				/* save q and accumulate without converting
-				   to Montgomery form. This means invprod
-				   is scaled by an increasing negative power 
-				   of 2 */
+		/* a single gcd checks the assumption: the product is
+		   coprime to p exactly when every q is, and the power
+		   of 2 scaling doesn't matter because p is odd. In 
+		   the rare case that some q is not coprime to p, 
+		   build the product again, leaving out the q that 
+		   share a factor with p */
 
-				qsave[j] = q;
-				if (invprod == 0) {
+		if (num_q > 0 && (invprod == 0 || 
+		    gcd64_odd(p, invprod) != 1)) {
+
+			q_ptr = q_array->packed_array;
+			invprod = 0;
+
+			for (j = 0; j < num_q; j++, 
+					q_ptr = q_packed_next(q_ptr)) {
+
+				uint64 q = q_ptr->q;
+				uint32 qmodp = (q >> 32) ? mp_mod64(q, p) :
+							(uint32)q % p;
+
+				if (mp_gcd_1(qmodp, p) != 1) {
+					qsave[j] = 0;
+				}
+				else if (invprod == 0) {
 					first = j;
-					invprod = q;
+					invprod = reduce_pp(q, pp, pp_r1, pp_w);
 				}
 				else {
-					invprod = montmul64(invprod, q, pp, pp_w);
+					invprod = montmul64(invprod, q, 
+							pp, pp_w);
 				}
+				invlist[j] = invprod;
 			}
-			invlist[j] = invprod;
 		}
 
 		j = num_q - 1;
@@ -1197,11 +1198,16 @@ batch_invert(p_packed_var_t * p_array, q_packed_var_t * q_array,
 void
 stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 		uint64 special_q_min, uint64 special_q_max, 
-		uint32 p_min, uint32 p_max)
+		uint64 special_q_start,
+		uint32 p_min, uint32 p_max,
+		stage1_trial_t *trial)
 {
 	/* core search code */
 
 	uint32 i, j;
+	uint32 wrapped = 0;
+	uint32 trial_batches = 0;
+	double trial_cpu = 0;
 	uint32 num_q_roots = 0;
 	uint32 num_p;
 	uint32 num_p_roots;
@@ -1219,17 +1225,9 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 	p_packed_var_t *p_array = &td->p_array;
 	q_packed_var_t *q_array = &td->q_array;
 
-	/* Each of the p values needs at least one entry 
-	   in the list to search, so the 'sieve size' implicit 
-	   in the dataset is the square of the largest p, 
-	   and the sieve starts at -sieve_size / 2 */
+	/* the sieve starts at -sieve_size / 2 */
 
-	/* round up to an even number; rounding down would make
-	   sieve_size smaller than p_max^2 when the latter is odd,
-	   so that a p equal to p_max would have no room in the
-	   sieve (the GPU code then loops forever) */
-
-	sieve_size = ((uint64)p_max * p_max + 1) & (uint64)(~1);
+	sieve_size = stage1_sieve_size(c, p_min, p_max);
 	td->p_array.sieve_size = sieve_size;
 
 	/* find the size of keys for collision search */
@@ -1273,20 +1271,31 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 	if (td->num_sort_alloc < i)
 		grow_sort(td, i * 5 / 4);
 
-	/* handle trivial lattice */
+	/* for a trial search, compute the expected yield and 
+	   time the search from here on; arrays that are too 
+	   small are not worth a trial */
 
-	if (special_q_min == 1) {
-		td->curr_q = 1;
-		memset(&td->curr_q_root, 0, sizeof(uint128));
+	if (trial != NULL) {
+		stage1_yield_t y;
+		p_packed_t *tmp = p_array->packed_array;
 
-		special_q_trivial(task, threadid, sort_key_bits);
-		num_q_roots++;
-		if (special_q_max == 1)
+		stage1_yield_init(&y, p_min, p_max);
+		for (i = 0; i < num_p; i++, tmp = p_packed_next(tmp))
+			stage1_yield_add(&y, tmp->p, tmp->num_roots);
+		stage1_yield_finish(&y, c, sieve_size, 
+				&trial->entries, &trial->collisions);
+
+		trial_cpu = get_thread_cpu_time();
+		if (trial->entries < MIN_TRIAL_ENTRIES)
 			goto finished;
 	}
 
-	sieve_fb_reset(t->sieve_q_fb, special_q_min, 
-			special_q_max, 1, MAX_ROOTS);
+	/* the special-q start from special_q_start;
+	   when that reaches special_q_max, the factory restarts 
+	   from special_q_min */
+
+	sieve_fb_reset(t->sieve_q_fb, special_q_start, 
+			special_q_max, d->q_min_roots, MAX_ROOTS);
 	while (1) {
 		q_packed_t * qptr;
 		uint64 * inv_array;
@@ -1295,10 +1304,19 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 		   roots they use */
 
 		q_packed_reset(q_array);
-		while (sieve_fb_next(t->sieve_q_fb, c, store_q_packed,
-					q_array) != P_SEARCH_DONE) {
-			if (q_array->num_q == SPECIALQ_BATCH_SIZE)
-				break;
+		while (q_array->num_q < SPECIALQ_BATCH_SIZE) {
+			if (sieve_fb_next(t->sieve_q_fb, c, store_q_packed,
+					q_array) == P_SEARCH_DONE) {
+
+				if (wrapped || 
+				    special_q_start <= special_q_min)
+					break;
+
+				sieve_fb_reset(t->sieve_q_fb, special_q_min,
+						special_q_start - 1, 
+						d->q_min_roots, MAX_ROOTS);
+				wrapped = 1;
+			}
 		}
 #if 0
 		printf("qprogs: %u entries, %u roots\n", 
@@ -1352,18 +1370,41 @@ stage1_specialq_cpu(task_data_t *task, uint32 threadid,
 					last_time = curr_time;
 
 					if (quit || (task->coeff_deadline &&
-					    curr_time - cpu_start_time >
+					    task->coeff_used + curr_time - 
+					    cpu_start_time >
 						task->coeff_deadline)) {
 						goto finished;
 					}
 				}
 			}
 		}
+
+		/* a search at the default size of special-q ends 
+		   once the automatic choice is available */
+
+		if (STOP_FOR_TUNING(task)) {
+			task->stopped_for_tuning = 1;
+			goto finished;
+		}
+
+		/* a trial search stops after enough batches */
+
+		if (trial != NULL && ++trial_batches >= 2 &&
+		    get_thread_cpu_time() - trial_cpu >= 
+				trial->time_limit)
+			goto finished;
 	}
 
 finished:
+	if (trial != NULL) {
+		if (trial->entries >= MIN_TRIAL_ENTRIES) {
+			trial->num_qroots = num_q_roots;
+			trial->elapsed = get_thread_cpu_time() - trial_cpu;
+		}
+	}
 	logprintf(obj, "searched %u special-q\n", num_q_roots);
 	curr_time = get_thread_cpu_time();
 	stage1_add_elapsed(d, curr_time - last_time);
+	task->coeff_used += curr_time - cpu_start_time;
 	t->cumulative_elapsed += curr_time - cpu_start_time;
 }

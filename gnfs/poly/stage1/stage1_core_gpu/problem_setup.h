@@ -128,37 +128,64 @@ struct Inverter
 			PPType * inv_ptr = q_inv + q_min * num_p + my_p;
 			PPType * qsave_ptr = q_inv_scratch + q_min * num_p + my_p;
 			PPType invprod = 0;
-			uint32 first = 0;
+			uint32 first = q_min;
 
-			for (j = q_min; j < q_max; j++, inv_ptr += num_p, 
+			// reduce each q mod pp, save it and accumulate the
+			// product without converting to Montgomery form.
+			// This means invprod is scaled by an increasing
+			// negative power of 2. Every q is assumed coprime
+			// to p, which is almost always true
+
+			for (j = q_min; j < q_max; j++, inv_ptr += num_p,
 						qsave_ptr += num_p) {
-
-				// reduce q mod pp
 
 				QType q = q_in[j];
 				PPType qmodpp = arith::mod(q, pp_t, pp, pp_w);
 
-				// current p and current q must be coprime
-				if (arith::gcd(p, q) != 1) {
-					*qsave_ptr = 0;
-				}
-				else {
-					// save q and accumulate without converting
-					// to Montgomery form. This means invprod
-					// is scaled by an increasing negative power 
-					// of 2
+				*qsave_ptr = qmodpp;
+				if (j == q_min)
+					invprod = qmodpp;
+				else
+					invprod = arith::montmul(invprod,
+							qmodpp, pp, pp_w);
+				*inv_ptr = invprod;
+			}
 
-					*qsave_ptr = qmodpp;
-					if (invprod == 0) {
+			// a single gcd checks the assumption: the product
+			// is coprime to p exactly when every q is, and the
+			// power of 2 scaling doesn't matter because p is
+			// odd. In the rare case that some q is not coprime
+			// to p, build the product again, leaving out the
+			// q that share a factor with p
+
+			if (q_min < q_max && (invprod == 0 ||
+			    ::gcd(static_cast<PPType>(p), invprod) != 1)) {
+
+				inv_ptr = q_inv + q_min * num_p + my_p;
+				qsave_ptr = q_inv_scratch + q_min * num_p + my_p;
+				invprod = 0;
+				first = 0;
+
+				for (j = q_min; j < q_max; j++,
+						inv_ptr += num_p,
+						qsave_ptr += num_p) {
+
+					QType q = q_in[j];
+					PPType qmodpp = *qsave_ptr;
+
+					if (arith::gcd(p, q) != 1) {
+						*qsave_ptr = 0;
+					}
+					else if (invprod == 0) {
 						first = j;
 						invprod = qmodpp;
 					}
 					else {
-						invprod = arith::montmul(invprod, 
+						invprod = arith::montmul(invprod,
 								qmodpp, pp, pp_w);
 					}
+					*inv_ptr = invprod;
 				}
-				*inv_ptr = invprod;
 			}
 
 			j--;
@@ -363,10 +390,11 @@ struct Transform
 				res = arith::montmul(res, q_inv, pp, pp_w);
 				res = arith::modsub(res, ss_pp, pp);
 
-				if (q_inv && my_proot < num_p_roots) {
-					// p and q are coprime, and res is guaranteed 
-					// to be less than sieve_size and thus is 
-					// usable for the collision search
+				if (q_inv && my_proot < num_p_roots && res < sieve_size) {
+					// p and q are coprime, and res is the smallest
+					// offset of this progression in the sieve. The
+					// sieve is usually larger than p^2, but can be
+					// smaller, in which case res may not be in it
 
 					// res + k * pp may also be < sieve_size for 
 					// a few k, and this represents almost free extra
@@ -376,16 +404,17 @@ struct Transform
 					// contiguously requires the whole CUDA block
 					// to cooperate 
 
-					// when OutKeyType is uint32 we assume sieve_size
-					// is close to 2^32 and need to take care to 
-					// avoid overflow of intermediate quantities
+					// when OutKeyType is uint32 the sieve size can
+					// be close to 2^32, so compare against the space
+					// left in the sieve rather than computing
+					// t + ppk, which could overflow
 
 					OutKeyType t = static_cast<OutKeyType>(res);
 					OutKeyType ppk = static_cast<OutKeyType>(pp);
-					OutKeyType limit = static_cast<OutKeyType>(
-								sieve_size) - ppk;
+					OutKeyType s = static_cast<OutKeyType>(
+								sieve_size);
 					count = 1;
-					while (t < limit) {
+					while (s - t > ppk) {
 						count++;
 						t += ppk;
 					}

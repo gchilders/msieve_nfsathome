@@ -54,6 +54,12 @@ extern "C"
 		_subborrow_u64(cy, a2, 0, &(a2));		\
 	}
 
+	static INLINE uint32 ctz64(uint64 x) {
+		unsigned long i;
+		_BitScanForward64(&i, x);
+		return (uint32)i;
+	}
+
 #elif defined(GCC_ASM64X)
 
 	#define PROD32(hi, lo, a, b) \
@@ -81,6 +87,8 @@ extern "C"
 		    "sbbq $0, %2  \n\t"		\
 		: "+r"(a0), "+r"(a1), "+r"(a2)	\
 		: "g"(b0), "g"(b1) : "cc")
+
+	#define ctz64(x) ((uint32)__builtin_ctzll(x))
 
 #else
 	#error "unsupported compiler combination"
@@ -201,6 +209,26 @@ mod128_64(uint128 num, uint64 t, uint64 n, uint64 w) {
 		return 0;
 	else
 		return n - rem;
+}
+
+/*------------------ Binary GCD -----------------------------------------*/
+/* gcd of x and y without divisions; x must be odd and y nonzero */
+
+static INLINE uint64 
+gcd64_odd(uint64 x, uint64 y) {
+
+	uint64 u = x;
+	uint64 v = y;
+
+	do {
+		v >>= ctz64(v);
+		x = MIN(u, v);
+		y = MAX(u, v);
+		u = x;
+		v = y - x;
+	} while (v != 0);
+
+	return u;
 }
 
 /*------------------ Initializing Montgomery arithmetic -----------------*/

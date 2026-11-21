@@ -549,6 +549,43 @@ store_specialq(uint64 q, uint32 num_roots, mpz_t *roots, void *extra)
 }
 
 /*------------------------------------------------------------------------*/
+/* the average number of sieve offsets for all the roots
+   in soa, for a sieve of the given size */
+
+static double
+expected_offsets(p_soa_t *soa, uint64 sieve_size)
+{
+	uint32 i;
+	double sum = 0;
+
+	for (i = 0; i < soa->num_roots; i++) {
+		uint32 which_p = soa->which_p[i];
+		double p = (soa->sizeof_p == sizeof(uint16)) ?
+				((uint16 *)soa->p)[which_p] :
+				((uint32 *)soa->p)[which_p];
+
+		sum += sieve_size / (p * p);
+	}
+	return sum;
+}
+
+/*------------------------------------------------------------------------*/
+static void
+add_yield(stage1_yield_t *y, p_soa_t *soa)
+{
+	uint32 i;
+
+	for (i = 0; i < soa->num_roots; i++) {
+		uint32 which_p = soa->which_p[i];
+		uint32 p = (soa->sizeof_p == sizeof(uint16)) ?
+				((uint16 *)soa->p)[which_p] :
+				((uint32 *)soa->p)[which_p];
+
+		stage1_yield_add(y, p, 1);
+	}
+}
+
+/*------------------------------------------------------------------------*/
 typedef struct {
 
 	CUcontext gpu_context;
@@ -613,6 +650,33 @@ get_collision_list(device_thread_data_t *t,
 
 /*------------------------------------------------------------------------*/
 static void
+wait_for_event(CUevent event)
+{
+	/* wait for the GPU to reach an event. Some drivers
+	   (e.g. under WSL2) ignore CU_CTX_BLOCKING_SYNC and
+	   CU_EVENT_BLOCKING_SYNC and spin while synchronizing,
+	   so that the host thread uses a whole CPU core waiting
+	   for the GPU; that core is then unavailable to other 
+	   threads, and its time counts twice against the search
+	   deadline. So poll the event and sleep in between. A
+	   batch of special-q takes milliseconds to seconds, so
+	   polling every 50 microseconds adds little delay */
+
+#if defined(WIN32) || defined(_WIN64)
+	CUDA_TRY(cuEventSynchronize(event))
+#else
+	CUresult status;
+	struct timespec ts = {0, 50000};
+
+	while ((status = cuEventQuery(event)) == CUDA_ERROR_NOT_READY)
+		nanosleep(&ts, NULL);
+
+	CUDA_TRY(status)
+#endif
+}
+
+/*------------------------------------------------------------------------*/
+static void
 check_found_array(task_data_t *task, 
 		uint32 threadid, 
 		q_soa_t * q_soa)
@@ -631,7 +695,8 @@ check_found_array(task_data_t *task,
 
 	/* we have to synchronize now */
 
-	CUDA_TRY(cuStreamSynchronize(t->stream))
+	CUDA_TRY(cuEventRecord(t->end_event, t->stream))
+	wait_for_event(t->end_event);
 
 	found_array_size = MIN(FOUND_ARRAY_SIZE - 1,
 				*(uint32 *)found_array);
@@ -1618,10 +1683,21 @@ handle_special_q_batch(task_data_t *task, uint32 threadid,
 	check_found_array(task, threadid, q_soa);
 
 	CUDA_TRY(cuEventRecord(t->end_event, t->stream))
-	CUDA_TRY(cuEventSynchronize(t->end_event))
+	wait_for_event(t->end_event);
 	CUDA_TRY(cuEventElapsedTime(&elapsed_ms, 
 			t->start_event, t->end_event))
 	printf("full batch %.3f ms\n", elapsed_ms);
+
+	/* the host thread sleeps while waiting for the GPU, so
+	   its CPU time does not include the time the GPU spends
+	   on this batch; add that time separately so it counts
+	   against the search deadlines. Batches take up to a few
+	   seconds even for the largest inputs, so if one appears
+	   to take more than a minute then assume the system was
+	   suspended and ignore it */
+
+	if (elapsed_ms > 0 && elapsed_ms < 60000)
+		t->gpu_elapsed += elapsed_ms / 1000;
 	return (obj->flags & MSIEVE_FLAG_STOP_SIEVING) || 
 		task->d->deadline_hit;
 }
@@ -1669,13 +1745,16 @@ gpu_thread_data_init(void *data, int threadid)
 		else
 			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm75.ptx"))
 	}
-	else if (d->gpu_info->compute_version_major >= 8) {
+	else if (d->gpu_info->compute_version_major == 8) {
 		if (d->gpu_info->compute_version_minor < 6)
 			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm80.ptx"))
 		else if (d->gpu_info->compute_version_minor < 9)
 			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm86.ptx"))
 		else
 			CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm89.ptx"))
+	}
+	else if (d->gpu_info->compute_version_major > 8) {
+		CUDA_TRY(cuModuleLoad(&t->gpu_module, "stage1_core_sm89.ptx"))
 	}
 	else {
 		printf("sorry, Nvidia doesn't want to support your card\n");
@@ -1685,6 +1764,9 @@ gpu_thread_data_init(void *data, int threadid)
 
 	t->launch = (gpu_launch_t *)xmalloc(NUM_GPU_FUNCTIONS *
 				sizeof(gpu_launch_t));
+
+	/* medium size collision search uses CUDA instructions that are only
+	   available on capability 7.0+ */
 
 	if (d->gpu_info->compute_version_major < 7)
 		num_kernels--; 
@@ -1708,8 +1790,14 @@ gpu_thread_data_init(void *data, int threadid)
 
 	CUDA_TRY(cuMemAlloc(&t->gpu_found_array, sizeof(found_t) *
 			FOUND_ARRAY_SIZE))
-	t->found_array = (found_t *)xmalloc(sizeof(found_t) * 
-			FOUND_ARRAY_SIZE);
+
+	/* the found array must be in pinned memory; a copy from
+	   the GPU to pageable memory does not return until the
+	   whole stream has finished, and some drivers spin while
+	   waiting for that */
+
+	CUDA_TRY(cuMemAllocHost((void **)&t->found_array, 
+			sizeof(found_t) * FOUND_ARRAY_SIZE))
 
 	CUDA_TRY(cuMemsetD8(t->gpu_found_array, 0, sizeof(found_t)))
 	t->min_collision_list_size = MIN_COLLISION_LIST_SIZE;
@@ -1749,7 +1837,7 @@ gpu_thread_data_free(void *data, int threadid)
 	CUDA_TRY(cuMemFree(t->gpu_collision_scratch))
 	CUDA_TRY(cuStreamDestroy(t->stream))
 
-	free(t->found_array);
+	CUDA_TRY(cuMemFreeHost(t->found_array))
 	CUDA_TRY(cuMemFree(t->gpu_found_array))
 
 	free(t->launch);
@@ -1827,10 +1915,16 @@ void gpu_sieve_data_free(void *gpu_data)
 void
 stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 		uint64 special_q_min, uint64 special_q_max, 
-		uint32 p_min, uint32 p_max)
+		uint64 special_q_start,
+		uint32 p_min, uint32 p_max,
+		stage1_trial_t *trial)
 {
 	uint32 quit = 0;
 	uint32 all_q_done = 0;
+	uint32 wrapped = 0;
+	uint32 trial_batches = 0;
+	double trial_cpu = 0;
+	double trial_gpu = 0;
 	uint32 num_p, num_p_roots;
 	uint32 q_batch_size;
 	uint32 q_search_array_size;
@@ -1844,7 +1938,6 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	poly_coeff_t *c = task->c;
 	stage1_sieve_thread_data_t *t0 = d->threads + threadid;
 	device_thread_data_t *t = (device_thread_data_t *)t0->hw_thread_data;
-	uint32 degree = d->poly->degree;
 
 	void *p_fb = t0->sieve_p_fb;
 	void *q_fb = t0->sieve_q_fb;
@@ -1858,18 +1951,11 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 
 	t->gpu_elapsed = 0;
 
-	/* we will be looking for collisions by sorting.
-	   Each of the p values needs at least one entry 
-	   in the list to search, so the 'sieve size' implicit 
-	   in the dataset is the square of the largest p, 
-	   and the sieve starts at -sieve_size / 2 */
+	/* we will be looking for collisions by sorting the
+	   offsets of the progressions that land in a sieve
+	   starting at -sieve_size / 2 */
 
-	/* round up to an even number; rounding down would make
-	   sieve_size smaller than p_max^2 when the latter is odd,
-	   so that a p equal to p_max would have no room in the
-	   sieve (the GPU code then loops forever) */
-
-	sieve_size = ((uint64)p_max * p_max + 1) & (uint64)(~1);
+	sieve_size = stage1_sieve_size(c, p_min, p_max);
 
 	/* build all the arithmetic progressions */
 
@@ -1907,13 +1993,21 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	while (!(sieve_size & ((uint64)1 << (sort_key_bits - 1))))
 		sort_key_bits--;
 
+	/* p of 32 bits always produce 64-bit keys, even if the
+	   sieve is small enough for 32-bit keys */
+
+	if (p_array->soa32.num_p > 0)
+		sort_key_bits = MAX(sort_key_bits, 33);
+
 	/* another limit on the number of special-q is the
 	   size of the array we want to sort. When p_min
 	   is about half of p_max, each root in the p batch
 	   will yield anywhere between 1 to 4 offsets less
-	   than sieve_size for each special-q. Experience shows 
-	   that on average each special-q generates about 
-	   2.5 - 3 times num_p_roots entries to sort. Earlier 
+	   than sieve_size for each special-q; on average a root
+	   of p has sieve_size / p^2 offsets in the sieve, which
+	   is about 2.5 - 3 for a sieve of size p_max^2 but can
+	   be much smaller for a sieve that only covers useful
+	   corrections (see stage1_sieve_size). Earlier 
 	   versions of this code assumed just one offset per root, 
 	   which allows simple GPU code but requires several
 	   times as many special-q values for a given number 
@@ -1924,7 +2018,13 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	   throughput will probably be higher if we do the 
 	   work to find all the offsets we are entitled to */
 
-	q_search_array_size = 3.0 * num_p_roots;
+	/* entries that do not fit in an array are dropped, so
+	   leave some room above the average */
+
+	q_search_array_size = 1.1 * (expected_offsets(&p_array->soa16, 
+					sieve_size) +
+				expected_offsets(&p_array->soa32, 
+					sieve_size)) + 1000;
 
 	/* we have enough information to decide on the size
 	   of a single batch. The initial problem setup needs
@@ -1983,12 +2083,36 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	printf("max q batch %u q array size %u\n", 
 			q_batch_size, q_search_array_size);
 #endif
-	/* initialize special-q factory */
+	/* initialize special-q factory, starting from
+	   special_q_start; when that reaches special_q_max, 
+	   the factory restarts from special_q_min */
 
-	sieve_fb_reset(q_fb, special_q_min, 
-			special_q_max, degree, MAX_ROOTS);
+	sieve_fb_reset(q_fb, special_q_start, 
+			special_q_max, d->q_min_roots, MAX_ROOTS);
+
+	/* for a trial search, compute the expected yield and 
+	   time the search from here on; arrays that are too 
+	   small are not worth a trial */
+
+	if (trial != NULL) {
+		stage1_yield_t y;
+
+		stage1_yield_init(&y, p_min, p_max);
+		add_yield(&y, &p_array->soa16);
+		add_yield(&y, &p_array->soa32);
+		stage1_yield_finish(&y, c, sieve_size, 
+				&trial->entries, &trial->collisions);
+
+		if (trial->entries < MIN_TRIAL_ENTRIES)
+			all_q_done = 1;
+
+		trial_cpu = get_thread_cpu_time();
+		trial_gpu = t->gpu_elapsed;
+	}
 
 	while (!quit && !all_q_done && !d->deadline_hit) {
+
+		uint32 batch_roots;
 
 		specialq_array_reset(sq);
 
@@ -1999,11 +2123,21 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 			if (sieve_fb_next(q_fb, c,
 				store_specialq, sq) == P_SEARCH_DONE) {
 
+				if (!wrapped && 
+				    special_q_start > special_q_min) {
+					sieve_fb_reset(q_fb, special_q_min, 
+							special_q_start - 1, 
+							d->q_min_roots, 
+							MAX_ROOTS);
+					wrapped = 1;
+					continue;
+				}
 				all_q_done = 1;
 				break;
 			}
 		}
-		if (sq->soa32.num_roots + sq->soa64.num_roots == 0)
+		batch_roots = sq->soa32.num_roots + sq->soa64.num_roots;
+		if (batch_roots == 0)
 			break;
 #if 1
 		printf("q batch %u+%u=%u, q roots %u+%u=%u x %u-bit\n",
@@ -2037,8 +2171,26 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 		last_cpu = curr_cpu;
 		last_gpu = t->gpu_elapsed;
 
-		if (elapsed > task->coeff_deadline)
+		if (task->coeff_deadline > 0 && 
+		    task->coeff_used + elapsed > task->coeff_deadline)
 			quit = 1;
+
+		/* a search at the default size of special-q ends 
+		   once the automatic choice is available */
+
+		if (STOP_FOR_TUNING(task)) {
+			task->stopped_for_tuning = 1;
+			quit = 1;
+		}
+
+		if (trial != NULL) {
+			trial->num_qroots += batch_roots;
+			trial->elapsed = curr_cpu - trial_cpu + 
+					t->gpu_elapsed - trial_gpu;
+			if (++trial_batches >= 2 && 
+			    trial->elapsed >= trial->time_limit)
+				quit = 1;
+		}
 	}
 
 	/* account for time since the last batch, if the loop
@@ -2047,6 +2199,8 @@ stage1_specialq_gpu(task_data_t *task, uint32 threadid,
 	curr_cpu = get_thread_cpu_time();
 	stage1_add_elapsed(d, curr_cpu - last_cpu + t->gpu_elapsed - last_gpu);
 
+	elapsed = curr_cpu - cpu_start_time + t->gpu_elapsed;
+	task->coeff_used += elapsed;
 	t0->cumulative_elapsed += elapsed;
 
 	if (t->pass2_dropped > 0) {
