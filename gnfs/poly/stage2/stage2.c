@@ -20,6 +20,8 @@ assess_init(assess_t *a)
 {
 	integrate_init(&a->integ_aux, SIZE_EPS,
 			double_exponential);
+	integrate_init(&a->murphy_aux, MURPHY_EPS,
+			gauss_patterson);
 	dickman_init(&a->dickman_aux);
 }
 
@@ -28,6 +30,7 @@ void
 assess_free(assess_t *a)
 {
 	integrate_free(&a->integ_aux);
+	integrate_free(&a->murphy_aux);
 	dickman_free(&a->dickman_aux);
 }
 
@@ -323,8 +326,16 @@ rootopt_run(poly_rootopt_t *data, stage2_curr_data_t *s,
 				&eff_norm, &projective_alpha);
 	}
 
-	if (eff_norm <= data->max_sizeopt_norm)
-		root_sieve_run(data, s, sizeopt_norm, projective_alpha);
+	if (eff_norm <= data->max_sizeopt_norm) {
+#ifdef ROOT_LATTICE_DEBUG
+		if (data->lattice_callback != NULL)
+			lattice_corpus_run(data, &s->root_sieve, c,
+					sizeopt_norm, projective_alpha);
+		else
+#endif
+			root_sieve_run(data, s, sizeopt_norm, 
+					projective_alpha);
+	}
 
 finished:
 	if (precision_changed)

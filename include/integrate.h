@@ -26,7 +26,8 @@ extern "C" {
 /* type of integrator */
 
 enum integrator_type {
-	double_exponential
+	double_exponential,
+	gauss_patterson
 };
 
 /* callback to evaluate the integrand at one point (base+offset).
@@ -34,6 +35,13 @@ enum integrator_type {
    they could have widely varying magnitudes */
 
 typedef double (*integrand_t)(double base, double offset, void *params);
+
+/* callback to evaluate the integrand at a single point. A rule whose
+   nodes do not approach the ends of the interval has no need of the
+   split above, and an integrand that does not have to undo it is
+   much cheaper to evaluate */
+
+typedef double (*integrand_single_t)(double x, void *params);
 
 /* structure controlling one integration */
 
@@ -60,6 +68,13 @@ void integrate_free(integrate_t *aux);
 
 uint32 integrate_run(integrate_t *aux, integrand_t func, void *params,
 			double *endpoints, uint32 num_endpoints);
+
+/* the same, for an integrator whose rule evaluates the integrand at
+   a single point: currently gauss_patterson */
+
+uint32 integrate_run_single(integrate_t *aux, integrand_single_t func,
+			void *params, double *endpoints,
+			uint32 num_endpoints);
 
 #ifdef __cplusplus
 }

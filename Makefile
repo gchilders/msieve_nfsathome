@@ -256,6 +256,8 @@ NFS_SRCS = \
 	gnfs/poly/stage2/optimize.c \
 	gnfs/poly/stage2/optimize_cvp.c \
 	gnfs/poly/stage2/optimize_joint.c \
+	gnfs/poly/stage2/root_isolated_deg6.c \
+	gnfs/poly/stage2/root_lattice_deg5.c \
 	gnfs/poly/stage2/root_sieve.c \
 	gnfs/poly/stage2/root_sieve_deg45_x.c \
 	gnfs/poly/stage2/root_sieve_deg5_xy.c \

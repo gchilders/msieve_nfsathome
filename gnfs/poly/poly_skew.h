@@ -85,6 +85,8 @@ typedef void (*rootopt_callback_t)(void *extra, uint32 deg,
 				double skewness, double size_score,
 				double root_score, double combined_score,
 				uint32 num_real_roots);
+#define MAX_LATTICE_CAPS 8
+
 typedef struct {
 	msieve_obj *obj;
 
@@ -97,6 +99,54 @@ typedef struct {
 
 	rootopt_callback_t callback;
 	void *callback_data;
+
+	/* lattice corpus mode ('lattice_corpus' in the options):
+	   instead of root sieving, each degree 5 polynomial gets
+	   the per-line bounds of its rotation region and a corpus
+	   of coset lattices at each of the num_lattice_caps caps
+	   (multiples of its size), written as one JSON record
+	   through lattice_callback(callback_data, record).
+	   lattice_log2_points is the log2 of the points per
+	   coset the conditions aim for, and lattice_cosets the
+	   number of cosets written per cap. Only available in
+	   a build with ROOT_LATTICE_DEBUG defined; otherwise
+	   lattice_callback stays NULL */
+
+	void (*lattice_callback)(void *extra, const char *record);
+
+	/* lattice sieve mode ('lattice_sieve'): the degree 5 root
+	   sieve sieves the first lattice_mix[i] cosets of cap i of
+	   the same corpus instead */
+
+	uint32 lattice_sieve;
+	uint32 lattice_mix[MAX_LATTICE_CAPS];
+	double lattice_line_frac;	/* fraction of each coset beyond
+					   lattice_ring sieved, on its
+					   lines of highest potential */
+	double lattice_ring;	/* the line sieve covers sizes beyond
+				   this multiple of the input's (0 none) */
+	double lattice_caps[MAX_LATTICE_CAPS];
+	uint32 num_lattice_caps;
+	double lattice_log2_points;
+	uint32 lattice_cosets;
+	uint32 lattice_planes;	/* degree 6: the c2 planes each cap's
+				   cosets are split over */
+
+	/* the root sieve ranks rotations by rank_size_weight *
+	   log(size) plus alpha ('rank_size_weight=' in the options,
+	   default 0.7 at degree 6 and 1 otherwise) */
+
+	double rank_size_weight;
+
+	/* degree 6 isolated rotation search (root_isolated_deg6.c;
+	   'isolated_caps=' in the options, off by default): a
+	   collision search over residue classes for rotations the
+	   sieves sample sparsely, at these caps (multiples of the
+	   input's size), on isolated_planes planes c2 per cap */
+
+	double isolated_caps[MAX_LATTICE_CAPS];
+	uint32 num_isolated_caps;
+	uint32 isolated_planes;
 } poly_rootopt_t;
 
 void poly_rootopt_init(poly_rootopt_t *data, msieve_obj *obj,

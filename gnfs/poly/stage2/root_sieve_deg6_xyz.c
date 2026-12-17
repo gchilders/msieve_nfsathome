@@ -263,9 +263,8 @@ sieve_xyz_run_deg6(root_sieve_t *rs, uint64 lattice_size,
 			line_max = 10000;
 		}
 
-		compute_line_size(rs->max_norm, &apoly,
-			rs->dbl_p, rs->dbl_d, direction,
-			line_min, line_max, &line_min, &line_max);
+		line_size_deg6(rs, &apoly, 0, curr_z, direction,
+				&line_min, &line_max);
 
 		if (line_min >= line_max) {
 			xyz->y_line_min[i] = 0;

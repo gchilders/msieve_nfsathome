@@ -520,9 +520,8 @@ sieve_xy_run_deg6(root_sieve_t *rs)
 	uint64 inv_xy;
 	uint64 inv_xyz;
 
-	compute_line_size(rs->max_norm, &rs->apoly,
-			rs->dbl_p, rs->dbl_d, direction,
-			-10000, 10000, &line_min, &line_max);
+	line_size_deg6(rs, &rs->apoly, 0, 0, direction,
+			&line_min, &line_max);
 	if (line_min > line_max)
 		return;
 
@@ -583,6 +582,7 @@ sieve_xy_run_deg6(root_sieve_t *rs)
 		xy->apoly = rs->apoly;
 		xy->apoly.coeff[3] += z_base * rs->dbl_p;
 		xy->apoly.coeff[2] -= z_base * rs->dbl_d;
+		xy->apoly_z = z_base;
 
 		mpz_set_d(xy->tmp1, line_min);
 		mpz_tdiv_q(xy->y_base, xy->tmp1, xy->mp_lattice_size);

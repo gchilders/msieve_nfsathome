@@ -149,6 +149,25 @@ cvp_cholesky(const double (*w)[MAX_VARS], double (*lt)[MAX_VARS],
 }
 
 /*-------------------------------------------------------------------------*/
+double
+cvp_radial_weight(uint32 degree, uint32 i, uint32 j)
+{
+	/* W_ij of the radial norm of a degree 4, 5 or 6 polynomial,
+	   so that ifs_radial is sum_ij W_ij v_i v_j with v_i =
+	   a_i * s^(i - degree/2); zero for other degrees */
+
+	switch (degree) {
+	case 4:
+		return cvp_weights_deg4[i][j];
+	case 5:
+		return cvp_weights_deg5[i][j];
+	case 6:
+		return cvp_weights_deg6[i][j];
+	}
+	return 0;
+}
+
+/*-------------------------------------------------------------------------*/
 void
 cvp_search_init(cvp_search_t *cs, uint32 degree)
 {

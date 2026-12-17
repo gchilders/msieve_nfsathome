@@ -350,9 +350,8 @@ sieve_x_run_deg6(root_sieve_t *rs)
 	xline_heap_t xline_heap;
 	uint32 cutoff_score;
 
-	compute_line_size(rs->max_norm, &xy->apoly,
-			rs->dbl_p, rs->dbl_d, direction,
-			-10000, 10000, &line_min, &line_max);
+	line_size_deg6(rs, &xy->apoly, 0, xy->apoly_z, direction,
+			&line_min, &line_max);
 	if (line_min > line_max)
 		return;
 
@@ -361,8 +360,6 @@ sieve_x_run_deg6(root_sieve_t *rs)
 					rs->num_primes, xy->mp_lattice_size, 
 					lattice_primes, &x->lattice_size,
 					line_max - line_min);
-	x->last_line_min = line_min;
-	x->last_line_max = line_max;
 
 	uint64_2gmp(x->lattice_size, x->tmp1);
 	mpz_invert(x->crt0, xy->mp_lattice_size, x->tmp1);
@@ -405,10 +402,9 @@ sieve_x_run_deg6(root_sieve_t *rs)
 		x->apoly = xy->apoly;
 		x->apoly.coeff[2] += mpz_get_d(rs->curr_y) * rs->dbl_p;
 		x->apoly.coeff[1] -= mpz_get_d(rs->curr_y) * rs->dbl_d;
-		compute_line_size(rs->max_norm, &x->apoly,
-				rs->dbl_p, rs->dbl_d, direction,
-				x->last_line_min, x->last_line_max,
-				&line_min, &line_max);
+		line_size_deg6(rs, &x->apoly, mpz_get_d(rs->curr_y),
+				xy->apoly_z, direction, &line_min,
+				&line_max);
 		if (line_min > line_max ||
 		    line_max - line_min < 10000 * x->dbl_lattice_size)
 			continue;

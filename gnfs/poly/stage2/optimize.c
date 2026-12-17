@@ -182,11 +182,18 @@ typedef struct {
 
 	ddpoly_t *rpoly;
 	ddpoly_t *apoly;
-	integrate_t *integ_aux;
+	integrate_t *murphy_aux;
 
 	dickman_t *dickman_aux;
 	double root_score_r;
 	double root_score_a;
+
+	/* roots of the base (untranslated) rpoly/apoly, found once per
+	   survivor; the minimizer's integer translation t shifts them
+	   uniformly, so the Murphy callback reuses them with
+	   root_shift = t instead of re-finding roots every step */
+	dd_complex_t roots[2*MAX_POLY_DEGREE];
+	uint32 roots_ok;
 
 	uint32 num_real_roots;
 } opt_data_t;
@@ -214,7 +221,7 @@ static double poly_murphy_callback(double *v, void *extra)
 	double s = v[VAR_S];
 	double score = 0;
 
-	if (s < 0.5)
+	if (s < 0.5 || !opt->roots_ok)
 		return 1e50;
 
 	new_rpoly.degree = 1;
@@ -225,10 +232,13 @@ static double poly_murphy_callback(double *v, void *extra)
 	new_apoly.degree = apoly->degree;
 	translate_dd(new_apoly.coeff, apoly->coeff, apoly->degree, t);
 
-	analyze_poly_murphy(opt->integ_aux, opt->dickman_aux,
+	/* the translated pair's roots are the base roots (found once,
+	   in optimize_final_core) shifted by t */
+
+	analyze_poly_murphy_run(opt->murphy_aux, opt->dickman_aux,
 				&new_rpoly, opt->root_score_r,
 				&new_apoly, opt->root_score_a,
-				s, &score, &opt->num_real_roots);
+				opt->roots, t, s, &score);
 
 	return -score;
 }
@@ -310,7 +320,7 @@ optimize_final_core(curr_poly_t *c, assess_t *assess, uint32 deg,
 
 	opt_data.rpoly = &rpoly;
 	opt_data.apoly = &apoly;
-	opt_data.integ_aux = &assess->integ_aux;
+	opt_data.murphy_aux = &assess->murphy_aux;
 	opt_data.dickman_aux = &assess->dickman_aux;
 	opt_data.root_score_r = root_score_r;
 	opt_data.root_score_a = root_score_a;
@@ -325,7 +335,15 @@ optimize_final_core(curr_poly_t *c, assess_t *assess, uint32 deg,
 	for (i = 0; i <= deg; i++)
 		apoly.coeff[i] = dd_gmp2dd(c->gmp_b[i]);
 
-	score = minimize(best, 2, 1e-5, 40, 
+	/* find the base polynomial's roots once; the minimizer only
+	   translates and skews, neither of which needs them refound */
+
+	opt_data.num_real_roots = 0;
+	opt_data.roots_ok = (analyze_poly_murphy_roots(&rpoly, &apoly,
+				opt_data.roots,
+				&opt_data.num_real_roots) == 0);
+
+	score = minimize(best, 2, 1e-5, 40,
 			poly_murphy_callback, &opt_data);
 
 	translate_gmp(c, c->gmp_b, deg, c->gmp_linb, 

@@ -201,7 +201,10 @@ sieve_xy_run_deg5(root_sieve_t *rs, uint64 lattice_size,
 	uint32 num_lattices;
 	uint32 y_blocks;
 	int64 curr_y;
-	double direction[3] = {0, 1, 0};
+	double dir_x[3] = {1, 0, 0};
+	double dir_y[3] = {0, 1, 0};
+	double gx[MAX_POLY_DEGREE + 1];
+	double gy[MAX_POLY_DEGREE + 1];
 
 	xy->lattice_size = lattice_size;
 	xy->dbl_lattice_size = (double)lattice_size;
@@ -252,27 +255,22 @@ sieve_xy_run_deg5(root_sieve_t *rs, uint64 lattice_size,
 	}
 	xy->num_lattices = num_lattices;
 
-	line_min = -10000;
-	line_max = 10000;
-	direction[0] = 1;
-	direction[1] = 0;
-	direction[2] = 0;
+	/* the x range of each y block, from the size model of
+	   the rotations by x and by y */
+
+	size_rotation(gx, rs->dbl_p, rs->dbl_d, dir_x);
+	size_rotation(gy, rs->dbl_p, rs->dbl_d, dir_y);
+	size_model_build(&rs->size_model, &rs->apoly, gx, gy, 
+			rs->max_norm);
 	curr_y = gmp2int64(xy->y_base);
 	for (i = 0; i < y_blocks; i++) {
-		dpoly_t apoly = rs->apoly;
 
-		apoly.coeff[2] += rs->dbl_p * curr_y;
-		apoly.coeff[1] -= rs->dbl_d * curr_y;
-
-		compute_line_size(rs->max_norm, &apoly,
-			rs->dbl_p, rs->dbl_d, direction,
-			line_min, line_max, &line_min, &line_max);
+		size_model_range(&rs->size_model, rs->max_norm, 
+				(double)curr_y, &line_min, &line_max);
 
 		if (line_min >= line_max) {
 			xy->x_line_min[i] = 0;
 			xy->x_line_max[i] = 0;
-			line_min = -10000;
-			line_max = 10000;
 		}
 		else {
 			xy->x_line_min[i] = line_min;

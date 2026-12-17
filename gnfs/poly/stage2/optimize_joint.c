@@ -59,7 +59,7 @@ $Id$
    		JOINT_PROJ_WEIGHT * alpha_proj
 
    where room is the number of integer rotations c0..c(d-4) within
-   a factor JOINT_ROOM_BUDGET of the norm (cvp_log_room). The
+   a factor joint_room_budget() of the norm (cvp_log_room). The
    weight was fitted to trunk -npr results on RSA-768 stage 1 hits:
    in Murphy E one unit of alpha is worth about 2.67 in log(norm),
    and the alpha the root sieve achieves falls by about 0.083 per
@@ -128,7 +128,6 @@ $Id$
 
 /* the root sieve room adjustment (see above) */
 
-#define JOINT_ROOM_BUDGET 100.0
 #define JOINT_ROOM_WEIGHT 0.22
 #define JOINT_PROJ_BOUND 100
 #define JOINT_PROJ_WEIGHT 2.0
@@ -726,6 +725,33 @@ joint_proj_alpha(optimize_joint_t *j, mpz_t *poly, uint32 deg,
 }
 
 /*--------------------------------------------------------------------*/
+static double
+joint_room_budget(uint32 degree, double *offset)
+{
+	/* the room budget, a factor of the norm (the square of
+	   the radial size). In degree 6 it matches the largest
+	   root sieve bound (ROOT_NORM_CAP = 100 times the size,
+	   so 10^4 times the norm): refitting against -npr results
+	   from the radial root sieve, room measured that far out
+	   ranks candidates better (Spearman 0.935 against 0.906
+	   at 100), with the same weight. Degrees 4 and 5 keep
+	   100: degree 5 does no better at any other budget, and
+	   degree 4 ranks a little better at smaller ones.
+
+	   The larger budget makes the room about 19.8 larger in
+	   every candidate (sd 2.4 on the refit corpus), so that
+	   much is subtracted to keep J on the scale the stage 2
+	   bounds in poly_param.c were calibrated to */
+
+	if (degree == 6) {
+		*offset = 19.8;
+		return 1e4;
+	}
+	*offset = 0;
+	return 100.0;
+}
+
+/*--------------------------------------------------------------------*/
 double
 optimize_joint_score(curr_poly_t *c, mpz_t *poly, mpz_t *lin,
 		double norm, double skew, double *room, double *proj)
@@ -735,8 +761,11 @@ optimize_joint_score(curr_poly_t *c, mpz_t *poly, mpz_t *lin,
 
 	optimize_joint_t *j = &c->joint;
 
-	*room = cvp_log_room(&c->cvp, poly, lin, norm, skew,
-				JOINT_ROOM_BUDGET);
+	double offset;
+	double budget = joint_room_budget(c->cvp.degree, &offset);
+
+	*room = cvp_log_room(&c->cvp, poly, lin, norm, skew, budget) -
+			offset;
 	*proj = joint_proj_alpha(j, poly, c->cvp.degree, 0);
 
 	return log(norm) - JOINT_ROOM_WEIGHT * *room + 

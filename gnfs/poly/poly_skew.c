@@ -42,9 +42,23 @@ locked_file_close(locked_file_t *f)
 
 typedef struct {
 	FILE *all_poly_file;
+	FILE *lattice_file;
 	poly_config_t *config;
-	mutex_t mutex;  /* guards all_poly_file and config */
+	mutex_t mutex;  /* guards the files and config */
 } rootopt_callback_data_t;
+
+#ifdef ROOT_LATTICE_DEBUG
+static void
+lattice_callback(void *extra, const char *record)
+{
+	rootopt_callback_data_t *data = (rootopt_callback_data_t *)extra;
+
+	mutex_lock(&data->mutex);
+	fprintf(data->lattice_file, "%s\n", record);
+	fflush(data->lattice_file);
+	mutex_unlock(&data->mutex);
+}
+#endif
 
 static void
 rootopt_callback(void *extra, uint32 degree, 
@@ -78,6 +92,15 @@ rootopt_callback(void *extra, uint32 degree,
 	poly.size_score = size_score;
 	poly.combined_score = combined_score;
 	poly.skewness = skewness;
+
+	/* the scores above come from the root sieve's ranking
+	   integrator (MURPHY_EPS); redo them to reporting accuracy */
+
+	analyze_poly(config, &poly);
+	size_score = poly.size_score;
+	root_score = poly.root_score;
+	combined_score = poly.combined_score;
+	num_real_roots = poly.num_real_roots;
 
 	mutex_lock(&data->mutex);
 
@@ -345,6 +368,68 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 
 		mpz_set(rootopt_data.gmp_N, n);
 		rootopt_data.degree = degree;
+
+		/* at degree 6, Murphy E after optimize_final weights
+		   log(size) about 0.7 as much as alpha (fitted on the
+		   final polynomials of RSA-768 and rsa240 inputs) */
+
+		rootopt_data.rank_size_weight = (degree == 6) ? 0.7 : 1.0;
+		if (obj->nfs_args != NULL) {
+			const char *tmp = strstr(obj->nfs_args,
+						"rank_size_weight=");
+			if (tmp != NULL)
+				rootopt_data.rank_size_weight =
+						strtod(tmp + 17, NULL);
+		}
+		if (rootopt_data.rank_size_weight != 1.0) {
+			logprintf(obj, "root sieve ranks by %g * log(size) "
+				"+ alpha\n", rootopt_data.rank_size_weight);
+		}
+
+		/* the degree 6 isolated rotation search: caps separated
+		   by colons, as for lattice_caps */
+
+		rootopt_data.isolated_planes = 8;
+		if (degree == 6 && obj->nfs_args != NULL) {
+			const char *tmp = strstr(obj->nfs_args,
+						"isolated_caps=");
+
+			if (tmp != NULL) {
+				char *end;
+
+				tmp += 14;
+				while (rootopt_data.num_isolated_caps <
+						MAX_LATTICE_CAPS) {
+					double cap = strtod(tmp, &end);
+
+					if (end == tmp || cap <= 1)
+						break;
+					rootopt_data.isolated_caps[
+					    rootopt_data.num_isolated_caps++] =
+							cap;
+					if (*end != ':')
+						break;
+					tmp = end + 1;
+				}
+			}
+			tmp = strstr(obj->nfs_args, "isolated_planes=");
+			if (tmp != NULL)
+				rootopt_data.isolated_planes =
+						strtoul(tmp + 16, NULL, 10);
+			if (rootopt_data.num_isolated_caps > 0) {
+				uint32 i;
+				char *p = buf;
+
+				for (i = 0; i < rootopt_data.num_isolated_caps;
+						i++) {
+					p += sprintf(p, " %g",
+						rootopt_data.isolated_caps[i]);
+				}
+				logprintf(obj, "isolated rotation search: "
+					"caps%s, %u planes per cap\n", buf,
+					rootopt_data.isolated_planes);
+			}
+		}
 		rootopt_data.max_sizeopt_norm = params->stage2_norm;
 		rootopt_data.min_e = params->final_norm;
 		rootopt_data.min_e_bernstein = 0;
@@ -371,6 +456,173 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 			exit(-1);
 		}
 		mutex_init(&rootopt_callback_data.mutex);
+
+		/* lattice corpus and lattice sieve modes; lists are
+		   separated by colons, since a comma selects the
+		   old-style coefficient range */
+
+		rootopt_callback_data.lattice_file = NULL;
+		if (obj->nfs_args != NULL &&
+				(strstr(obj->nfs_args, "lattice_corpus") != NULL ||
+				strstr(obj->nfs_args, "lattice_sieve") != NULL)) {
+			const char *tmp;
+			uint32 i, num_mix = 0;
+			uint32 corpus = (strstr(obj->nfs_args, 
+					"lattice_corpus") != NULL);
+
+#ifndef ROOT_LATTICE_DEBUG
+			/* the corpus (JSON) output is only built
+			   with ROOT_LATTICE_DEBUG */
+
+			if (corpus) {
+				printf("error: lattice_corpus needs a build "
+					"with ROOT_LATTICE_DEBUG defined\n");
+				exit(-1);
+			}
+#endif
+
+			/* the lattice sieve is by default a hybrid: the
+			   lattice sieve over caps 3, 10 and 30 and the
+			   line sieve beyond 3 times the input's size
+			   (lattice_ring); with lattice_ring=0 the lattice
+			   sieve alone, over caps 10, 30 and 100. Degree 6
+			   uses caps 3 and 10 with 12 and 36 cosets over
+			   the best 12 planes, and the whole line sieve
+			   (lattice_ring 1) */
+
+			rootopt_data.lattice_ring = corpus ? 0 :
+					(degree == 6) ? 1 : 3;
+			rootopt_data.lattice_line_frac = 0.5;
+			tmp = strstr(obj->nfs_args, "lattice_line_frac=");
+			if (tmp != NULL)
+				rootopt_data.lattice_line_frac = 
+						strtod(tmp + 18, NULL);
+			tmp = strstr(obj->nfs_args, "lattice_ring=");
+			if (tmp != NULL)
+				rootopt_data.lattice_ring = strtod(tmp + 13, NULL);
+
+			rootopt_data.lattice_log2_points = 29;
+			rootopt_data.lattice_cosets = 20;
+			rootopt_data.num_lattice_caps = 3;
+			rootopt_data.lattice_caps[0] = 10;
+			rootopt_data.lattice_caps[1] = 30;
+			rootopt_data.lattice_caps[2] = 100;
+			if (rootopt_data.lattice_ring > 0) {
+				rootopt_data.lattice_caps[0] = 3;
+				rootopt_data.lattice_caps[1] = 10;
+				rootopt_data.lattice_caps[2] = 30;
+			}
+			if (degree == 6) {
+				rootopt_data.num_lattice_caps = 2;
+				rootopt_data.lattice_caps[0] = 3;
+				rootopt_data.lattice_caps[1] = 10;
+			}
+
+			tmp = strstr(obj->nfs_args, "lattice_caps=");
+			if (tmp != NULL) {
+				char *end;
+
+				tmp += 13;
+				rootopt_data.num_lattice_caps = 0;
+				while (rootopt_data.num_lattice_caps < 
+						MAX_LATTICE_CAPS) {
+					double cap = strtod(tmp, &end);
+
+					if (end == tmp || cap <= 1)
+						break;
+					rootopt_data.lattice_caps[
+						rootopt_data.num_lattice_caps++] = cap;
+					if (*end != ':')
+						break;
+					tmp = end + 1;
+				}
+			}
+			tmp = strstr(obj->nfs_args, "lattice_points=");
+			if (tmp != NULL)
+				rootopt_data.lattice_log2_points = 
+						strtod(tmp + 15, NULL);
+			tmp = strstr(obj->nfs_args, "lattice_cosets=");
+			if (tmp != NULL)
+				rootopt_data.lattice_cosets = 
+						strtoul(tmp + 15, NULL, 10);
+			rootopt_data.lattice_planes = (degree == 6) ? 12 : 4;
+			tmp = strstr(obj->nfs_args, "lattice_planes=");
+			if (tmp != NULL)
+				rootopt_data.lattice_planes = 
+						strtoul(tmp + 15, NULL, 10);
+
+			/* cosets sieved per cap; by default 7:7:6 for
+			   three caps, else 7 each; degree 6 12 for its
+			   first cap and 36 for the others */
+
+			tmp = strstr(obj->nfs_args, "lattice_mix=");
+			if (tmp != NULL) {
+				char *end;
+
+				tmp += 12;
+				while (num_mix < MAX_LATTICE_CAPS) {
+					unsigned long k = strtoul(tmp, &end, 10);
+
+					if (end == tmp)
+						break;
+					rootopt_data.lattice_mix[num_mix++] = k;
+					if (*end != ':')
+						break;
+					tmp = end + 1;
+				}
+			}
+			for (i = num_mix; i < rootopt_data.num_lattice_caps; i++) {
+				if (degree == 6)
+					rootopt_data.lattice_mix[i] = (i == 0) ?
+							12 : 36;
+				else if (i == 2 && num_mix == 0 &&
+						rootopt_data.num_lattice_caps == 3)
+					rootopt_data.lattice_mix[i] = 6;
+				else
+					rootopt_data.lattice_mix[i] = 7;
+			}
+
+#ifdef ROOT_LATTICE_DEBUG
+			if (corpus) {
+				sprintf(buf, "%s.lat", obj->savefile.name);
+				rootopt_callback_data.lattice_file = 
+							fopen(buf, "a");
+				if (rootopt_callback_data.lattice_file == NULL) {
+					printf("error: cannot open lattice "
+						"corpus file\n");
+					exit(-1);
+				}
+				rootopt_data.lattice_callback = 
+							lattice_callback;
+				logprintf(obj, "lattice corpus to %s: %u caps, "
+					"2^%.1f points per coset, %u cosets\n",
+					buf, rootopt_data.num_lattice_caps,
+					rootopt_data.lattice_log2_points,
+					rootopt_data.lattice_cosets);
+			}
+			else
+#endif
+			{
+				char *p = buf;
+
+				rootopt_data.lattice_sieve = 1;
+				for (i = 0; i < rootopt_data.num_lattice_caps; 
+						i++) {
+					p += sprintf(p, " %g (%u cosets)",
+						rootopt_data.lattice_caps[i],
+						rootopt_data.lattice_mix[i]);
+				}
+				if (rootopt_data.lattice_ring > 0) {
+					sprintf(p, ", line sieve beyond %gx",
+						rootopt_data.lattice_ring);
+				}
+				logprintf(obj, "lattice sieve: caps%s, "
+					"2^%.1f points per coset (degree 6: "
+					"over %u planes per cap)\n", buf,
+					rootopt_data.lattice_log2_points,
+					rootopt_data.lattice_planes);
+			}
+		}
 	}
 
 	if (obj->flags & MSIEVE_FLAG_NFS_POLY1) {
@@ -509,6 +761,8 @@ void find_poly_core(msieve_obj *obj, mpz_t n,
 		poly_rootopt_free(&rootopt_data);
 
 		fclose(rootopt_callback_data.all_poly_file);
+		if (rootopt_callback_data.lattice_file != NULL)
+			fclose(rootopt_callback_data.lattice_file);
 		mutex_free(&rootopt_callback_data.mutex);
 	}
 }

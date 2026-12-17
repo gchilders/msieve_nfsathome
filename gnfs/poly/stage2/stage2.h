@@ -59,6 +59,11 @@ typedef struct {
 } cvp_search_t;
 
 void cvp_search_init(cvp_search_t *cs, uint32 degree);
+
+/* weight W_ij of the radial norm, for degrees 4 to 6 */
+
+double cvp_radial_weight(uint32 degree, uint32 i, uint32 j);
+
 void cvp_search_free(cvp_search_t *cs);
 
 /*-----------------------------------------------------------------------*/
@@ -179,7 +184,8 @@ typedef struct {
 /* data for rating polynomial yield */
 
 typedef struct {
-	integrate_t integ_aux;
+	integrate_t integ_aux;	/* the size score, double exponential */
+	integrate_t murphy_aux;	/* the Murphy score, Gauss-Patterson */
 	dickman_t dickman_aux;
 } assess_t;
 
@@ -264,6 +270,18 @@ double optimize_joint_score(curr_poly_t *c, mpz_t *poly, mpz_t *lin,
 
 #define MAX_SIEVE_PRIME 100
 #define ROOT_HEAP_SIZE 200
+
+/* the sieve's alpha covers only primes up to MAX_SIEVE_PRIME, so
+   its heap holds ROOT_HEAP_WIDEN times the ROOT_HEAP_SIZE
+   candidates that get the full optimize_final; those are the best
+   by log(size) plus the alpha to ROOT_RESCORE_BOUND */
+
+#ifndef ROOT_HEAP_WIDEN
+#define ROOT_HEAP_WIDEN 10
+#endif
+#ifndef ROOT_RESCORE_BOUND
+#define ROOT_RESCORE_BOUND 500
+#endif
 #define LOG_SCALE_FACTOR 1000
 #define ROOT_SCORE_COARSE_MIN (-4.0)
 
@@ -289,13 +307,118 @@ typedef struct {
 	uint32 contrib_array_size;
 	uint32 contrib_array_offset;
 	uint16 *contrib_array;
+	uint32 period;		/* a period of the line's array (a power
+				   of the prime, 1 if it is constant) */
 } sieve_prime_t;
+
+/*-------------------------------------------------------------------------*/
+/* The pass sieve (root_sieve_line.c), the core shared by the line
+   sieve and the degree 5 lattice sieve. A line of points is
+   sieved as a list of passes, each a periodic pattern of exact
+   16-bit scores: one prime's, or the sum of several primes'
+   (merged, of period the product of theirs; see
+   group_sieve_passes). The scores are sieved as bytes: each
+   pattern less its minimum, rounded to the nearest multiple of a
+   step D, with D chosen so the passes' ranges sum to PASS_Q_SPAN
+   steps, and added with saturation into blocks of block_size
+   points. Each pass's wheel is one period of its byte pattern
+   followed by a block's worth of overhang, so each block adds it
+   in one run from the pass's place, which carries over from
+   block to block. Rounding moves
+   each pass by at most D/2, so a point of exact score s has a
+   byte sum Q >= pass_sieve_qmin(ps, s); a group of PASS_SCAN
+   points with no such Q can be skipped (pass_group_any), and the
+   groups that pass get their exact scores from the patterns.
+
+   Per line the caller adds its passes (pass_sieve_add for a
+   pattern it keeps, pass_sieve_add_sum to merge several), and
+   quantizes them and builds their wheels (pass_sieve_quant); for
+   each interval of the line it sets the passes' places at the
+   interval's first point (pass_sieve_start) and sieves it a block
+   at a time (pass_sieve_block), each block at most block_size
+   points */
+
+#define PASS_SCAN 16		/* points per skip test */
+#define PASS_Q_SPAN 255		/* the byte range */
+#define PASS_MEMBERS_MAX 4	/* primes per merged pass */
+
+typedef struct {
+	const uint16 *pat;	/* M exact scores, buf or the caller's */
+	uint32 M;
+	uint16 *buf;		/* a merged pattern */
+	uint8 *pat8;		/* M byte scores */
+	uint8 *wheel8;		/* pat8 and a block of overhang */
+	uint32 r, blk_r;	/* pattern place of the next block, and
+				   of the current block's first point */
+	uint32 step;		/* block size mod M */
+	uint32 cap, cap8, capw;	/* allocated in buf, pat8, wheel8 */
+} sieve_pass_t;
+
+typedef struct {
+	uint32 num_passes;
+	sieve_pass_t pass[MAX_SIEVE_PRIME];
+	uint32 D, H, MN;	/* the step, the rounding slack and the
+				   sum of the minima */
+	uint32 block_size;	/* points per block */
+	uint8 *block;		/* the current block's byte sums */
+} pass_sieve_t;
+
+void pass_sieve_init(pass_sieve_t *ps, msieve_obj *obj);
+void pass_sieve_free(pass_sieve_t *ps);
+void pass_sieve_add(pass_sieve_t *ps, const uint16 *pat, uint32 M);
+void pass_sieve_add_sum(pass_sieve_t *ps, const uint16 * const *pats,
+			const uint32 *pers, uint32 num, uint32 prod);
+void pass_sieve_quant(pass_sieve_t *ps);
+void pass_sieve_start(pass_sieve_t *ps, int64 start);
+void pass_sieve_block(pass_sieve_t *ps, uint32 len);
+void pass_sieve_exact(pass_sieve_t *ps, uint32 x, uint32 n, 
+			uint16 *out);
+
+/* the smallest byte sum of a point whose exact score is at least
+   score (0 if any may be) */
+
+static INLINE uint32
+pass_sieve_qmin(pass_sieve_t *ps, int64 score)
+{
+	int64 x = score - (int64)ps->MN - (int64)ps->H;
+
+	if (x <= 0)
+		return 0;
+	return (uint32)MIN((x + ps->D - 1) / ps->D, 255);
+}
+
+/* whether any of the PASS_SCAN byte sums at g (aligned to 16
+   bytes) is at least qmin */
+
+#if defined(HAS_SSE2) && (defined(__SSE2__) || defined(_M_X64) || \
+		(defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#include <emmintrin.h>
+#define PASS_SSE2
+#endif
+
+static INLINE uint32
+pass_group_any(const uint8 *g, uint32 qmin)
+{
+#if defined(PASS_SSE2)
+	__m128i v = _mm_load_si128((const __m128i *)g);
+
+	return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(v,
+			_mm_set1_epi8((char)(uint8)qmin)), v)) != 0;
+#else
+	uint32 t, any = 0;
+
+	for (t = 0; t < PASS_SCAN; t++)
+		any |= (g[t] >= qmin);
+	return any;
+#endif
+}
 
 typedef struct {
 	mpz_t x;
 	mpz_t y;
 	int64 z;
 	double score;
+	double log_size;
 } rotation_t;
 
 typedef struct {
@@ -329,10 +452,75 @@ typedef struct {
 void compute_lattices(hit_t *hitlist, uint32 num_lattice_primes,
 			lattice_t *lattices, uint64 lattice_size,
 			uint32 num_lattices, uint32 dim);
-void compute_line_size(double max_norm, dpoly_t *apoly,
-		  double dbl_p, double dbl_d, double direction[3],
-		  double last_line_min_in, double last_line_max_in,
-		  double *line_min, double *line_max);
+/* the size model of the root sieve (root_sieve_util.c). One
+   (skew, translation) point of the model: there the squared size 
+   of the polynomial rotated by (x, y) is q + 2*(bx*x + by*y) + 
+   axx*x^2 + 2*axy*x*y + ayy*y^2 */
+
+typedef struct {
+	double s, t;
+	double q, bx, by;
+	double axx, axy, ayy;
+} size_point_t;
+
+/* the grid points with nonempty ellipses, num_points of them with
+   alloc allocated, for rotations of coeff[] by gx[] and (if dim
+   is 2) gy[]. With one rotation, (best_s, best_t) is the grid
+   point with the smallest minimum size best_fmin, and last_fmin
+   is scratch */
+
+typedef struct {
+	size_point_t *points;
+	uint32 num_points;
+	uint32 alloc;
+	double best_fmin, best_s, best_t;
+	double last_fmin;
+	uint32 degree;
+	uint32 dim;
+	double coeff[MAX_POLY_DEGREE + 1];
+	double gx[MAX_POLY_DEGREE + 1];
+	double gy[MAX_POLY_DEGREE + 1];
+} size_model_t;
+
+void size_model_free(size_model_t *m);
+
+/* build the model of the rotations by gx (and gy if not NULL)
+   of apoly whose size is at most max_norm */
+
+void size_model_build(size_model_t *m, dpoly_t *apoly, 
+		double *gx, double *gy, double max_norm);
+
+/* the range of x for rotations (x, y) with size at most max_norm,
+   which is at most the norm the model was built for; an empty 
+   range has line_min >= line_max */
+
+void size_model_range(size_model_t *m, double max_norm, double y,
+		double *line_min, double *line_max);
+
+/* the same for a model with one rotation (gy NULL), with the 
+   ends of the range refined beyond the grid */
+
+void size_model_line(size_model_t *m, double max_norm,
+		double *line_min, double *line_max);
+
+/* the rotation coefficients of (dx + dy*x + dz*x^2) * (p*x - d) */
+
+void size_rotation(double *g, double dbl_p, double dbl_d, 
+		double direction[3]);
+
+/* size_model_build and size_model_line for the rotation 
+   in direction[] */
+
+void compute_line_size(size_model_t *m, double max_norm, 
+		dpoly_t *apoly, double dbl_p, double dbl_d, 
+		double direction[3], double *line_min, 
+		double *line_max);
+
+/* the size of apoly minimized over skew and translation */
+
+double size_min(dpoly_t *apoly, double *best_skew, double *best_xlate);
+double size_min_from(dpoly_t *apoly, double u, double t, double *best_skew,
+			double *best_xlate);
 
 
 /* sieve for selecting XYZ triplets */
@@ -370,6 +558,7 @@ typedef struct {
 	/* degree 6 only */
 	uint16 curr_score;
 	dpoly_t apoly;
+	int64 apoly_z;		/* the plane c2 that apoly is on */
 	mpz_t crt0;
 	mpz_t crt1;
 	mpz_t resclass_x;
@@ -397,8 +586,6 @@ typedef struct {
 
 	dpoly_t apoly;
 
-	double last_line_min;
-	double last_line_max;
 	uint16 curr_score;
 
 	mpz_t x_base;
@@ -415,8 +602,109 @@ typedef struct {
 void sieve_x_alloc(sieve_x_t *x);
 void sieve_x_free(sieve_x_t *x);
 
-#define UNROLL 4
+/* the root sieves add each prime's contributions to a block of
+   16-bit scores from a contribution array that repeats the prime's
+   pattern UNROLL times, consumed in words of UNROLL scores so that
+   the array's period is a whole number of words. No score reaches
+   2^16.
+
+   The inner loop is left to the compiler: on the rootsize corpus a
+   plain loop beat SSE2 intrinsics (aligned or not, unrolled by hand
+   or not) by 15-40%, in -march=native and generic x86-64 builds
+   alike, and UNROLL 4 beat 1 and 8. That replaced the MMX loop of
+   the line sieve, and its emms */
+
+#ifndef UNROLL
+	#define UNROLL 4
+#endif
 #define DEFAULT_BLOCK_SIZE  8192
+
+/* the multiple precision state of the degree 5 lattice sieve's
+   coset construction (root_lattice_deg5.c), set up once with the
+   root sieve. A coset's conditions are combined by CRT into
+   c0 + Rr*c1 = Cc mod Q1 (one root per prime) and (c0, c1) =
+   (A, B) mod P2 (two roots), and from those its lines: c1 =
+   B + k*P2, c0 = base + k*delta mod step = Q1*P2 */
+
+typedef struct {
+	mpz_t x, m;		/* residue and modulus being combined */
+	mpz_t inv, tmp;
+} coset_scratch_t;
+
+typedef struct {
+	mpz_t Q1, Rr, Cc;	/* one-root conditions */
+	mpz_t P2, A, B;		/* class conditions */
+	mpz_t step, base, delta;
+} coset_work_t;
+
+typedef struct {
+	coset_scratch_t scratch;
+	coset_work_t work;
+} coset_t;
+
+void coset_init(coset_t *cs);
+void coset_free(coset_t *cs);
+
+/* degree 6: a region of rotations (c0 + c1*x + c2*x^2) * g as a
+   union of ellipsoids (root_lattice_deg5.c). At fixed (skew,
+   translation) the squared size is a quadratic in the rotation, so
+   the rotations within the bound form an exact ellipsoid; a region
+   keeps a few of these, seeded at the optima of planes c2 = z and
+   of lines across them. The lattice sieve builds one per cap; the
+   line sieve grows one as its bound rises, since an ellipsoid stays
+   valid at any bound (only its radius changes) */
+
+#define ELL_NMAX 7
+
+typedef struct {
+	double st[2];		/* (log skew, translation / skew) */
+	double v[ELL_NMAX];	/* L * scaled f, W = L'L the weights */
+	double m[3][ELL_NMAX];	/* L * scaled x^k * g */
+	double zlo, zhi;	/* its c2 range at the bound */
+} ell_t;
+
+typedef struct {
+	uint32 n;		/* coefficients */
+	double bound;		/* squared size bound */
+	uint32 num, alloc;
+	ell_t *e;
+	int64 zlo, zhi;		/* the planes within the bound when
+				   last grown */
+
+	/* the c0 interval forms of the ellipsoids covering one
+	   plane (5 numbers each), for the line sieve's x lines */
+	uint32 form_valid;
+	int64 form_z;
+	uint32 num_form, form_alloc;
+	double *form;
+} ell_region_t;
+
+void ell_region_free(ell_region_t *R);
+
+/* add ellipsoids for the squared bound 'bound' (seeding at most
+   max_planes planes) to R, which keeps the ones it has */
+
+void ell_region_grow(ell_region_t *R, curr_poly_t *c, double initial_norm,
+			double bound, uint32 max_planes);
+
+/* change R's bound without adding ellipsoids */
+
+void ell_region_set_bound(ell_region_t *R, double bound);
+
+/* the hull of the ellipsoids' ranges of multiples t of the rotation
+   dir[] from the rotation base[], as whole numbers; returns zero
+   (and line_min = line_max = 0) if empty */
+
+uint32 ell_region_range(ell_region_t *R, const double base[3],
+			const double dir[3], double *line_min,
+			double *line_max);
+
+/* an upper bound on the squared size of the rotation c[]: its
+   smallest value at the ellipsoids' (skew, translation), returned
+   with that log skew u and translation t */
+
+double ell_region_size(ell_region_t *R, const double c[3], double *u,
+			double *t);
 
 typedef struct {
 	poly_rootopt_t *data;
@@ -428,13 +716,19 @@ typedef struct {
 	double random_root_score;
 
 	uint16 *sieve_block;
+	pass_sieve_t pass_sieve;	/* the passes of the line and lattice
+					   sieves, allocated once (pass_sieve_init) */
+	uint32 line_bias;	/* the line's primes with no pass */
 
 	dpoly_t apoly;
 	double dbl_p;
 	double dbl_d;
 	double max_norm;
+	double min_norm;	/* rotations at or below this size are
+				   left out (another sieve covers them) */
 
 	root_heap_t root_heap;
+	size_model_t size_model;
 
 	sieve_xyz_t xyzdata;
 	sieve_xy_t xydata;
@@ -442,10 +736,41 @@ typedef struct {
 
 	mpz_t curr_x, curr_y;
 	int64 curr_z;
+
+	/* the sieve scores affine roots only, and the projective
+	   part of alpha is not quite fixed: rotation changes the
+	   coefficient that enters the projective roots mod p^4.
+	   Candidates are scored with the change in its fast
+	   approximation; curr_poly holds the unrotated polynomial,
+	   proj_base its approximate projective alpha and
+	   proj_poly the scratch rotated copy */
+
+	curr_poly_t *curr_poly;
+	mpz_poly_t proj_poly;
+	mpz_t proj_tmp;
+	double proj_base;
+
+	/* the degree 5 lattice sieve's coset construction */
+
+	coset_t coset;
+
+	/* the degree 6 line sieve's bounds: a union of ellipsoids,
+	   grown at the bounds in ell_norm's checkpoints */
+
+	ell_region_t ell;
+	double ell_norm;
 } root_sieve_t;
 
 void root_sieve_init(root_sieve_t *rs);
 void root_sieve_free(root_sieve_t *rs);
+
+/* degree 6 line sieve: the range of multiples of the rotation
+   direction[] from the rotation (0, c1, c2), whose polynomial is
+   apoly, within rs->max_norm */
+
+void line_size_deg6(root_sieve_t *rs, dpoly_t *apoly, double c1, int64 c2,
+			double direction[3], double *line_min,
+			double *line_max);
 
 uint64 find_lattice_size_z(double line_length);
 void sieve_xyz_run_deg6(root_sieve_t *rs, uint64 lattice_size,
@@ -456,8 +781,11 @@ void sieve_xy_run_deg5(root_sieve_t *rs, uint64 lattice_size,
 			double line_min, double line_max);
 void sieve_xy_run_deg6(root_sieve_t *rs);
 
+/* the x lattice for lines of about points points each */
+
+#define XLINE_POINTS 1e5
 uint64 find_lattice_size_x(mpz_t prev_lattice_size,
-				double line_length);
+				double line_length, double points);
 void sieve_x_run_deg4(root_sieve_t *rs, uint64 lattice_size,
 			double line_min, double line_max);
 void sieve_x_run_deg5(root_sieve_t *rs);
@@ -465,8 +793,20 @@ void sieve_x_run_deg6(root_sieve_t *rs);
 
 void root_sieve_line(root_sieve_t *rs);
 
+/* the merged sieve passes of the line and lattice sieves
+   (root_sieve.c): items 0..n-1 of periods per[] (each > 1) are
+   grouped largest period first, each with the smallest periods
+   that keep the product within limit, at most max_num to a
+   group. mem[] gets the items group by group, num[] the size
+   of each group and prod[] its period (the product); returns
+   the number of groups */
+
+uint32 group_sieve_passes(const uint32 *per, uint32 n, uint32 limit,
+			uint32 max_num, uint32 *mem, uint32 *num,
+			uint32 *prod);
+
 void save_rotation(root_heap_t *heap, mpz_t x, mpz_t y,
-		int64 z, float score);
+		int64 z, float score, double log_size);
 
 /*-------------------------------------------------------------------------*/
 
@@ -499,6 +839,41 @@ void root_sieve_run(poly_rootopt_t *data, stage2_curr_data_t *s,
 
 void optimize_final(mpz_t x, mpz_t y, int64 z, poly_rootopt_t *data,
 			stage2_curr_data_t *s);
+
+/* lattice corpus mode (root_lattice_deg5.c): the per-line bounds
+   and coset corpus record of the degree 5 polynomial in c, with
+   size initial_norm, passed to data->lattice_callback; rs only
+   supplies its coset_t. Only built with ROOT_LATTICE_DEBUG */
+
+#ifdef ROOT_LATTICE_DEBUG
+void lattice_corpus_run(poly_rootopt_t *data, root_sieve_t *rs,
+			curr_poly_t *c, double initial_norm,
+			double alpha_proj);
+#endif
+
+/* lattice sieve mode (root_lattice_deg5.c): the first
+   data->lattice_mix[i] cosets of each cap of the corpus are
+   sieved (outside lattice_ring, only their best lines), and the
+   best rotations fill the root heap of rs (set up by init_sieve);
+   root_sieve_run adds the line sieve beyond lattice_ring */
+
+void lattice_sieve_run(poly_rootopt_t *data, root_sieve_t *rs,
+			curr_poly_t *c, double initial_norm);
+
+/* the root sieve's per-prime score grid mod m = p^k over (c0, c1)
+   (root_lattice_deg5.c): score[c0*m + c1] for f mod m in fm[0..d],
+   g mod m in lm[0..1]; cnt and nq are m*m scratch */
+
+void lat_score_grid(uint32 p, uint32 k, const uint32 *fm, uint32 d,
+		const uint32 *lm, uint32 *cnt, uint32 *nq, double *score);
+
+/* degree 6 isolated rotations (root_isolated_deg6.c, optional,
+   'isolated_caps=' in the options): a collision search over
+   residue classes of (c0, c1) on the planes c2 = z with the most
+   expected tail mass, whose best rotations go to the root heap */
+
+void isolated_search_run(poly_rootopt_t *data, root_sieve_t *rs,
+			curr_poly_t *c, double initial_norm);
 
 #ifdef __cplusplus
 }

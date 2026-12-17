@@ -114,12 +114,12 @@ save_xline(xline_heap_t *heap, uint32 score,
 
 /*-------------------------------------------------------------------------*/
 uint64 find_lattice_size_x(mpz_t prev_lattice_size,
-				double line_length)
+				double line_length, double points)
 {
 	uint32 i, p;
 	uint64 curr_size = 1;
 	double target_size = line_length / 
-			mpz_get_d(prev_lattice_size) / 1e5;
+			mpz_get_d(prev_lattice_size) / points;
 	uint32 num_lattice_primes = 0;
 
 	if (line_length < 2000000)
@@ -438,6 +438,29 @@ compare_xlines(const void *x, const void *y)
 }
 
 /*-------------------------------------------------------------------------*/
+/* The points per line of the degree 5 line sieve. Its time is
+   mostly per line (size optimization and the lattice arithmetic),
+   so from XLINE_BIG_DIGITS digits up the lines are lengthened to
+   XLINE_BIG_POINTS, with a smaller x lattice; at most 300 lines
+   are sieved, so the search covers more rotations. Below that
+   the longer lines did not help (NOTES.md) */
+
+#ifndef XLINE_BIG_DIGITS
+#define XLINE_BIG_DIGITS 165
+#endif
+#ifndef XLINE_BIG_POINTS
+#define XLINE_BIG_POINTS 1e6
+#endif
+
+static double
+xline_points_deg5(root_sieve_t *rs)
+{
+	if (mpz_sizeinbase(rs->data->gmp_N, 10) >= XLINE_BIG_DIGITS)
+		return XLINE_BIG_POINTS;
+	return XLINE_POINTS;
+}
+
+/*-------------------------------------------------------------------------*/
 void
 sieve_x_run_deg5(root_sieve_t *rs)
 {
@@ -466,7 +489,8 @@ sieve_x_run_deg5(root_sieve_t *rs)
 		return;
 
 	x->lattice_size = find_lattice_size_x(xy->mp_lattice_size,
-					line_max - line_min);
+					line_max - line_min,
+					xline_points_deg5(rs));
 
 	num_lattice_primes = x->num_lattice_primes = 
 				find_lattice_primes(rs->primes, 

@@ -39,27 +39,6 @@ typedef struct {
 	dpoly_t apoly;
 } murphy_param_t;
 
-static const double recip_factorial[] = {
-  5.00000000000000000e-01,
-  1.66666666666666657e-01,
-  4.16666666666666644e-02,
-  8.33333333333333322e-03,
-  1.38888888888888894e-03,
-  1.98412698412698413e-04,
-  2.48015873015873016e-05,
-  2.75573192239858925e-06,
-  2.75573192239858883e-07,
-  2.50521083854417202e-08,
-  2.08767569878681002e-09,
-  1.60590438368216133e-10,
-  1.14707455977297245e-11,
-  7.64716373181981641e-13,
-  4.77947733238738525e-14,
-  2.81145725434552060e-15,
-};
-
-#define NUM_RECIP_FACTORIALS (sizeof(recip_factorial) / sizeof(double))
-
 /*------------------------------------------------------------------*/
 static int compare_double(const void *x, const void *y) {
 	double *xx = (double *)x;
@@ -367,150 +346,45 @@ uint32 analyze_poly_size(integrate_t *integ_aux,
 }
 
 /*------------------------------------------------------------------*/
-static double eval_dpoly(dpoly_t *poly,
-			double x0, double xh, 
-			double y0, double yh) {
+static double murphy_homog(dpoly_t *poly, double x, double y) {
 
-	/* evaluate poly(x0+xh, y0+yh) using a Taylor series
-	   centered at poly(x0,y0). We have to do this because
-	   the numerical integrator will sample the integrand 
-	   extremely close to poly(x,y)=0, and in that case
-	   xh and yh will be of such different magnitude compared
-	   to x0 and y0 that we will run into numerical trouble */
+	/* evaluate the homogeneous form sum(coeff[i] * x^i * y^(deg-i))
+	   by Horner's rule in x, carrying the powers of y alongside.
 
-	uint32 i, j, k;
-	uint32 deg = poly->degree;
+	   The size score's integrand goes to some trouble to evaluate
+	   its polynomials as a Taylor series about a nearby point,
+	   because the DE rule it uses samples arbitrarily close to the
+	   ends of each interval, where the polynomial has a root, and
+	   there the offset from the endpoint is of such a different
+	   magnitude from the endpoint itself that forming their sum
+	   would lose it entirely. The Gauss-Patterson rule used below
+	   places its own nodes and never approaches an endpoint that
+	   closely, so the integrand can be evaluated directly */
+
+	int32 i;
 	double *coeff = poly->coeff;
-	double xbinom[MAX_POLY_DEGREE+1][MAX_POLY_DEGREE+1];
-	double ybinom[MAX_POLY_DEGREE+1][MAX_POLY_DEGREE+1];
-	double sum[MAX_POLY_DEGREE+1];
-	double *xrow, *yrow;
-	double res;
+	double acc = coeff[poly->degree];
+	double ypow = y;
 
-	xbinom[1][0] = xh;
-	xbinom[1][1] = x0;
-	for (i = 2; i <= deg; i++) {
-
-		double *polyj = xbinom[i-1];
-		double *polyk = xbinom[1];
-		double *row = xbinom[i];
-
-		for (j = 0; j <= i; j++)
-			row[j] = 0;
-
-		for (j = 0; j < i; j++) {
-			row[j+0] += polyj[j] * polyk[0];
-			row[j+1] += polyj[j] * polyk[1];
-		}
+	for (i = (int32)poly->degree - 1; i >= 0; i--) {
+		acc = acc * x + coeff[i] * ypow;
+		ypow *= y;
 	}
-
-	ybinom[1][0] = yh;
-	ybinom[1][1] = y0;
-	for (i = 2; i <= deg; i++) {
-
-		double *polyj = ybinom[i-1];
-		double *polyk = ybinom[1];
-		double *row = ybinom[i];
-
-		for (j = 0; j <= i; j++)
-			row[j] = 0;
-
-		for (j = 0; j < i; j++) {
-			row[j+0] += polyj[j] * polyk[0];
-			row[j+1] += polyj[j] * polyk[1];
-		}
-	}
-
-	xrow = xbinom[deg];
-	yrow = ybinom[deg];
-	for (i = 0; i <= deg; i++)
-		sum[i] = xrow[i] * coeff[deg] + yrow[i] * coeff[0];
-
-	for (i = 1; i < deg; i++) {
-
-		uint32 xdeg = i;
-		uint32 ydeg = deg - i;
-
-		xrow = xbinom[xdeg];
-		yrow = ybinom[ydeg];
-		for (j = 0; j <= xdeg; j++) {
-			for (k = 0; k <= ydeg; k++) {
-				sum[j+k] += coeff[i] * xrow[j] * yrow[k];
-			}
-		}
-	}
-
-	res = sum[0];
-	for (i = 1; i <= deg; i++)
-		res += sum[i];
-
-	return res;
+	return acc;
 }
 
 /*------------------------------------------------------------------*/
-static double murphy_integrand(double r, double h, void *params) {
+static double murphy_integrand(double r, void *params) {
 
 	murphy_param_t *p = (murphy_param_t *)params;
-	double x0, xh, y0, yh;
-	double polyval_r, polyval_a;
-
-	/* we need to convert the angular measure (r+h), with
-	   r and h of possibly very different magnitudes, into
-	   cartesian measures (x0+xh, y0+yh) so that we can use
-	   the homogeneous form of the NFS polynomials */
-
-	if (fabs(h) > 0.1) {
-		x0 = cos(r + h);
-		y0 = sin(r + h);
-		xh = yh = 0;
-	}
-	else {
-		uint32 i;
-		double term, hpow;
-
-		/* sum the Taylor series for cos(r+h) and sin(r+h)
-		   simultaneously */
-
-		x0 = cos(r);
-		y0 = sin(r);
-		hpow = h;
-		xh = -y0 * h;
-		yh = x0 * h;
-
-		for (i = 0; i < NUM_RECIP_FACTORIALS; i += 2) {
-
-			hpow *= -h;
-			term = hpow * recip_factorial[i];
-
-			xh += x0 * term;
-			yh += y0 * term;
-
-			hpow *= h;
-			term = hpow * recip_factorial[i+1];
-
-			xh -= y0 * term;
-			yh += x0 * term;
-
-			if (fabs(term) <= 1e-16 * (fabs(xh) + fabs(yh)))
-				break;
-		}
-	}
-
-	/* skew the coordinates */
-
-	x0 *= p->skew_x;
-	xh *= p->skew_x;
-	y0 *= p->skew_y;
-	yh *= p->skew_y;
-
-	/* evaluate the NFS polynomials at the skewed coordinates */
-
-	polyval_r = eval_dpoly(&p->rpoly, x0, xh, y0, yh);
-	polyval_a = eval_dpoly(&p->apoly, x0, xh, y0, yh);
+	double x = cos(r) * p->skew_x;
+	double y = sin(r) * p->skew_y;
+	double polyval_r = murphy_homog(&p->rpoly, x, y);
+	double polyval_a = murphy_homog(&p->apoly, x, y);
 
 	/* polyval_[ra] give a measure of the size of sieve values
 	   contained in a ray emanating from the origin at an angle 
-	   of (r+h) radians. The integrand is the probability that
+	   of r radians. The integrand is the probability that
 	   sieve values on this ray are [ra]fb-limit-smooth, after 
 	   small primes are removed */
 
@@ -523,30 +397,56 @@ static double murphy_integrand(double r, double h, void *params) {
 }
 
 /*------------------------------------------------------------------*/
-uint32 analyze_poly_murphy(integrate_t *integ_aux, dickman_t *dickman_aux,
+uint32 analyze_poly_murphy_roots(ddpoly_t *rpoly, ddpoly_t *apoly,
+			dd_complex_t *roots, uint32 *num_real_roots) {
+
+	/* find the roots of rpoly * apoly, leaving the rdeg rational
+	   roots first and the adeg algebraic roots after them, and
+	   count how many of the algebraic roots are real. The roots
+	   depend only on the polynomials, not on the skewness or on
+	   any later translation (which shifts every root uniformly),
+	   so a caller optimizing over those can find them once */
+
+	uint32 i;
+	uint32 rdeg = rpoly->degree;
+	uint32 adeg = apoly->degree;
+
+	*num_real_roots = 0;
+
+	if (find_poly_roots(rpoly->coeff, rdeg, roots)) {
+		printf("rational poly rootfinder failed\n");
+		return 1;
+	}
+	if (find_poly_roots(apoly->coeff, adeg, roots + rdeg)) {
+		printf("algebraic poly rootfinder failed\n");
+		return 1;
+	}
+
+	for (i = 0; i < adeg; i++) {
+		if (dd_cmp_d(roots[rdeg+i].i, 0.0) == 0)
+			(*num_real_roots)++;
+	}
+	return 0;
+}
+
+/*------------------------------------------------------------------*/
+void analyze_poly_murphy_run(integrate_t *murphy_aux, dickman_t *dickman_aux,
 			ddpoly_t *rpoly, double root_score_r,
 			ddpoly_t *apoly, double root_score_a,
-			double skewness, double *result,
-			uint32 *num_real_roots) {
+			dd_complex_t *roots, double root_shift,
+			double skewness, double *result) {
 
-	/* Given the skewness and root score for an NFS polynomial
-	   pair, calculate the probability that an average sieve 
-	   value in the sieving region has all rational (resp. algebraic)
-	   factors less than rfb_limit (resp. afb_limit) 
-	 
-	   Ideally the sieving area and factor base limits should vary
-	   with the size of the NFS input, but we fix them here to
-	   be compatible with the code in pol51. That code uses a
-	   trapezoidal approximation to the integral and computes
-	   Dickman's function via linear interpolation from pre-tabulated
-	   values. The following uses a full numerical integrator and 
-	   the classical Dickman series instead, but the integrand is
-	   so smooth most of the time that the end effect is the same.
-	   This code uses about 90% fewer integrand evaluations though */
+	/* integrate the Murphy figure of merit for (rpoly, apoly) at
+	   the given skewness, using roots found by
+	   analyze_poly_murphy_roots. root_shift is added to the real
+	   part of every root before it becomes an integration
+	   breakpoint: when rpoly and apoly are a base pair translated
+	   by t, their roots are the base roots shifted by t, so a
+	   caller passes the base roots and root_shift = t rather than
+	   re-finding the roots of the translated pair */
 
 	uint32 i, j;
 	murphy_param_t params;
-	dd_complex_t roots[2*MAX_POLY_DEGREE];
 	double angles[2*MAX_POLY_DEGREE+2];
 	uint32 num_roots, num_angles;
 	uint32 rdeg = rpoly->degree;
@@ -574,24 +474,7 @@ uint32 analyze_poly_murphy(integrate_t *integ_aux, dickman_t *dickman_aux,
 	for (i = 0; i <= adeg; i++)
 		params.apoly.coeff[i] = apoly->coeff[i].hi;
 
-	/* find the roots of rpoly * apoly */
-
-	if (find_poly_roots(rpoly->coeff, rdeg, roots)) {
-		printf("rational poly rootfinder failed\n");
-		return 1;
-	}
-	num_roots = rdeg;
-	if (find_poly_roots(apoly->coeff, adeg, roots + num_roots)) {
-		printf("algebraic poly rootfinder failed\n");
-		return 1;
-	}
-	num_roots += adeg;
-
-	*num_real_roots = 0;
-	for (i = 0; i < adeg; i++) {
-		if (dd_cmp_d(roots[rdeg+i].i, 0.0) == 0)
-			(*num_real_roots)++;
-	}
+	num_roots = rdeg + adeg;
 
 	/* convert the roots to angles between 0 and pi. Since the
 	   integrator will skew values of x and y derived from these
@@ -602,7 +485,8 @@ uint32 analyze_poly_murphy(integrate_t *integ_aux, dickman_t *dickman_aux,
 		if (roots[i].i.hi < 0.0)
 			continue;
 
-		angles[j++] = atan2(1.0, roots[i].r.hi / skewness);
+		angles[j++] = atan2(1.0,
+				(roots[i].r.hi + root_shift) / skewness);
 	}
 	angles[j] = 0.0;
 	angles[j+1] = M_PI;
@@ -612,9 +496,50 @@ uint32 analyze_poly_murphy(integrate_t *integ_aux, dickman_t *dickman_aux,
 
 	qsort(angles, (size_t)num_angles, sizeof(double), compare_double);
 
-	integrate_run(integ_aux, murphy_integrand, 
-			&params, angles, num_angles);
+	/* a nonzero return means murphy_aux is not one of the
+	   integrators that evaluate the integrand at a single point;
+	   say so rather than hand back a score of zero, which would
+	   look like a very bad polynomial */
 
-	*result = integ_aux->result / M_PI;
+	if (integrate_run_single(murphy_aux, murphy_integrand,
+				&params, angles, num_angles)) {
+		printf("murphy integrator failed\n");
+		*result = 0.0;
+		return;
+	}
+
+	*result = murphy_aux->result / M_PI;
+}
+
+/*------------------------------------------------------------------*/
+uint32 analyze_poly_murphy(integrate_t *murphy_aux, dickman_t *dickman_aux,
+			ddpoly_t *rpoly, double root_score_r,
+			ddpoly_t *apoly, double root_score_a,
+			double skewness, double *result,
+			uint32 *num_real_roots) {
+
+	/* Given the skewness and root score for an NFS polynomial
+	   pair, calculate the probability that an average sieve
+	   value in the sieving region has all rational (resp. algebraic)
+	   factors less than rfb_limit (resp. afb_limit)
+
+	   Ideally the sieving area and factor base limits should vary
+	   with the size of the NFS input, but we fix them here to
+	   be compatible with the code in pol51. That code uses a
+	   trapezoidal approximation to the integral and computes
+	   Dickman's function via linear interpolation from pre-tabulated
+	   values. The following uses a full numerical integrator and
+	   the classical Dickman series instead, but the integrand is
+	   so smooth most of the time that the end effect is the same.
+	   This code uses about 90% fewer integrand evaluations though */
+
+	dd_complex_t roots[2*MAX_POLY_DEGREE];
+
+	if (analyze_poly_murphy_roots(rpoly, apoly, roots, num_real_roots))
+		return 1;
+
+	analyze_poly_murphy_run(murphy_aux, dickman_aux,
+				rpoly, root_score_r, apoly, root_score_a,
+				roots, 0.0, skewness, result);
 	return 0;
 }

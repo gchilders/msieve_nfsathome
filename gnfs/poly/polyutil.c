@@ -131,7 +131,7 @@ void analyze_poly(poly_config_t *config, poly_select_t *poly) {
 
 	poly->root_score = root_score_a;
 
-	analyze_poly_murphy(&config->integ_aux, &config->dickman_aux,
+	analyze_poly_murphy(&config->murphy_aux, &config->dickman_aux,
 				&ddr, root_score_r, &dda, root_score_a, 
 				poly->skewness, &poly->combined_score,
 				&poly->num_real_roots);
@@ -206,6 +206,8 @@ void poly_config_init(poly_config_t *config) {
 
 	integrate_init(&config->integ_aux, SIZE_EPS,
 			double_exponential);
+	integrate_init(&config->murphy_aux, MURPHY_EPS_FINAL,
+			gauss_patterson);
 
 	dickman_init(&config->dickman_aux);
 }
@@ -220,5 +222,6 @@ void poly_config_free(poly_config_t *config) {
 		free(config->heap[i]);
 	}
 	integrate_free(&config->integ_aux);
+	integrate_free(&config->murphy_aux);
 	dickman_free(&config->dickman_aux);
 }
