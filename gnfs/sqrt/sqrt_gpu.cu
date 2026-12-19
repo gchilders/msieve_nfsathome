@@ -2079,7 +2079,7 @@ void *sqrt_gpu_init(msieve_obj *obj, uint64 max_q_bits, uint32 degree)
 
 	if ((double)c->max_digits * 65535.0 * 65535.0 >= (double)PRIME ||
 	    maxn > (1ULL << MAX_TRANSFORM_LOG)) {
-		sqrt_infoprintf(obj, "square root: modulus too large for one "
+		logprintf(obj, (char *)"square root: modulus too large for one "
 				"NTT prime, using CPU\n");
 		free(c);
 		return NULL;
@@ -2094,7 +2094,7 @@ void *sqrt_gpu_init(msieve_obj *obj, uint64 max_q_bits, uint32 degree)
 
 	if (cudaMemGetInfo(&gfree, &gtotal) != cudaSuccess ||
 	    (double)bytes > 0.90 * (double)gfree) {
-		sqrt_infoprintf(obj, "square root: needs %.1f GB on the GPU, "
+		logprintf(obj, (char *)"square root: needs %.1f GB on the GPU, "
 				"%.1f GB free, using CPU\n",
 				(double)bytes / 1073741824.0,
 				(double)gfree / 1073741824.0);
@@ -2369,7 +2369,7 @@ int sqrt_gpu_mod_q(void *ctx, mpz_poly_t *p, mpz_t q, mpz_poly_t *res)
 	if (set_transform(c, 2 * ((mpz_sizeinbase(q, 2) + DIGIT_BITS - 1) /
 				DIGIT_BITS) + 8) || ensure_mu(c, q)) {
 		c->ok = 0;
-		sqrt_infoprintf(c->obj, "square root: GPU cannot hold this "
+		logprintf(c->obj, (char *)"square root: GPU cannot hold this "
 				"modulus, using CPU\n");
 		return -1;
 	}
@@ -2429,7 +2429,7 @@ int sqrt_gpu_mul_mod_q(void *ctx, mpz_poly_t *p1, mpz_poly_t *p2,
 	if (set_transform(c, 2 * ((mpz_sizeinbase(q, 2) + DIGIT_BITS - 1) /
 			DIGIT_BITS) + 8) || ensure_mu(c, q)) {
 		c->ok = 0;
-		sqrt_infoprintf(c->obj, "square root: GPU cannot hold this "
+		logprintf(c->obj, (char *)"square root: GPU cannot hold this "
 				"modulus, using CPU\n");
 		return -1;
 	}

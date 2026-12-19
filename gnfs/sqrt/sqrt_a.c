@@ -1269,10 +1269,10 @@ static uint32 get_initial_inv_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 
 				k = count_poly_factors_mod_q(alg_poly, tmp_q,
 						&obj->seed1, &obj->seed2);
-				if (k >= 2 && (best_k == 0 || k < best_k)) {
+				if (k >= 1 && (best_k == 0 || k < best_k)) {
 					best_k = k;
 					best_q = tmp_q;
-					if (k == 2)
+					if (k == 1)
 						break;
 				}
 			}
@@ -1570,7 +1570,7 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 					prev_gpu = sqrt_prof.lift_modq_gpu;
 				}
 			}
-			if (is_last && chain != NULL && num_iter > 1)
+			if (is_last && chain != NULL)
 				chain_freed = 1;
 
 			mpz_poly_mul(isqrt_mod_q, prod, alg_poly, is_last ? 1 : 0, 0);
