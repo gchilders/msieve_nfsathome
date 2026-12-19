@@ -615,7 +615,7 @@ static int gpu_mul_grow(relation_prod_t *prodinfo, mpz_poly_t *prod1,
 	   minutes those levels take. */
 
 	sqrt_gpu_free(prodinfo->gpu);
-	logprintf(prodinfo->obj, "product tree: growing the GPU context to %.2lf Gbit\n", (double)(2 * need) / 1e9);
+	sqrt_infoprintf(prodinfo->obj, "product tree: growing the GPU context to %.2lf Gbit\n", (double)(2 * need) / 1e9);
 	prodinfo->gpu = sqrt_gpu_init(prodinfo->obj, 2 * need,
 				(uint32)prodinfo->monic_poly->degree);
 	if (prodinfo->gpu == NULL) {
@@ -636,11 +636,11 @@ static int gpu_mul_grow(relation_prod_t *prodinfo, mpz_poly_t *prod1,
 
 		uint64 slack = need + need / 20;
 
-		logprintf(prodinfo->obj, "product tree: retrying at %.2lf Gbit\n", (double)slack / 1e9);
+		sqrt_infoprintf(prodinfo->obj, "product tree: retrying at %.2lf Gbit\n", (double)slack / 1e9);
 		prodinfo->gpu = sqrt_gpu_init(prodinfo->obj, slack,
 					(uint32)prodinfo->monic_poly->degree);
 		if (prodinfo->gpu == NULL) {
-			logprintf(prodinfo->obj, "product tree: retrying at %.2lf Gbit\n", (double)need / 1e9);
+			sqrt_infoprintf(prodinfo->obj, "product tree: retrying at %.2lf Gbit\n", (double)need / 1e9);
 			prodinfo->gpu = sqrt_gpu_init(prodinfo->obj, need,
 						(uint32)prodinfo->monic_poly->degree);
 		}
@@ -738,7 +738,7 @@ static void note_level(relation_prod_t *prodinfo, uint32 depth)
 
 	if (g <= 0 || c <= 0)
 		return;
-	logprintf(prodinfo->obj, (char *)"product tree: level %u "
+	sqrt_infoprintf(prodinfo->obj, "product tree: level %u "
 		"(%" PRIu64 " nodes, %.1lf Mbit): GPU %.2lf s, "
 		"CPU %.2lf s, %.2lfx, card %s here\n",
 		depth, nodes,
@@ -1066,7 +1066,7 @@ static int try_gpu_mul(relation_prod_t *prodinfo, mpz_poly_t *prod1,
 				   tiny coefficients it is the latter: the
 				   reduction the CPU does is nearly free. */
 
-				logprintf(prodinfo->obj, "product tree: GPU "
+				sqrt_infoprintf(prodinfo->obj, "product tree: GPU "
 					"sample %u of %u at %.2lf Mbit "
 					"(widest %.2lf): GPU %.1lf ms, "
 					"CPU %.1lf ms, %.2lfx\n",
@@ -1077,7 +1077,7 @@ static int try_gpu_mul(relation_prod_t *prodinfo, mpz_poly_t *prod1,
 				/* no verdict until there is one to pass */
 
 				if (prodinfo->gpu_speedup > 0)
-					logprintf(prodinfo->obj, "product tree: GPU "
+					sqrt_infoprintf(prodinfo->obj, "product tree: GPU "
 						"verified against CPU at %.2lf Mbit, "
 						"%.1lfx one CPU multiply, so "
 						"levels up to %u nodes\n",
@@ -1393,7 +1393,7 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 		uint64 want = (uint64)mpz_sizeinbase(q, 2);
 
 		if (gpu != NULL && sqrt_gpu_max_q(gpu) < want) {
-			logprintf(obj, "square root: lift needs %.0lf Mbit, "
+			sqrt_infoprintf(obj, "square root: lift needs %.0lf Mbit, "
 					"the tree left %.0lf, rebuilding\n",
 					(double)want / 1e6,
 					(double)sqrt_gpu_max_q(gpu) / 1e6);
@@ -1447,7 +1447,7 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 					(chain[cj].degree + 1);
 		}
 		sqrt_prof.lift_chain = prof_now() - t0;
-		logprintf(obj, "square root: prod mod q chained over %u steps, %.2lf GB, %.1lf s\n",
+		sqrt_infoprintf(obj, "square root: prod mod q chained over %u steps, %.2lf GB, %.1lf s\n",
 				num_iter - 1, (double)kept / 8e9,
 				sqrt_prof.lift_chain);
 	}
@@ -1593,7 +1593,7 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 				break;
 			}
 			if (num_roots > 1)
-				logprintf(obj, "square root: CRT root %u of %u did not converge\n",
+				sqrt_infoprintf(obj, "square root: CRT root %u of %u did not converge\n",
 						r_idx + 1, num_roots);
 		}
 

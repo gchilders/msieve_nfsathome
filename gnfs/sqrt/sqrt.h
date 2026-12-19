@@ -15,11 +15,26 @@ $Id$
 #ifndef _GNFS_SQRT_SQRT_H_
 #define _GNFS_SQRT_SQRT_H_
 
+#include <stdarg.h>
 #include "gnfs.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* print informational GPU/CPU selection and retry messages only to
+   stdout (never to the logfile) so the logfile matches CPU sqrt output */
+
+static INLINE void sqrt_infoprintf(msieve_obj *obj, const char *fmt, ...) {
+	va_list ap;
+
+	if (obj != NULL && (obj->flags & MSIEVE_FLAG_LOG_TO_STDOUT)) {
+		va_start(ap, fmt);
+		vfprintf(stdout, fmt, ap);
+		fflush(stdout);
+		va_end(ap);
+	}
+}
 
 uint32 get_prime_for_sqrt(mpz_poly_t *alg_poly,
 			  uint32 min_value,
