@@ -1213,62 +1213,105 @@ static void multiply_relations(relation_prod_t *prodinfo,
 #define ISQRT_NUM_ATTEMPTS 10
 
 static uint32 get_initial_inv_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
-				mpz_poly_t *prod, mpz_poly_t *isqrt_mod_q, 
+				mpz_poly_t *prod, mpz_poly_t *init_roots,
+				uint32 max_roots, uint32 *num_roots_out,
 				mpz_t q_out) {
 
-	/* find the prime q_out and the initial value of the
-	   reciprocal square root of prod(x) mod q_out to use 
-	   for the Newton iteration */
+	/* find the prime q_out and all sign-distinct initial reciprocal
+	   square roots of prod(x) mod q_out to use for the Newton iteration.
+	   When alg_poly has no irreducible prime (e.g. Phi_24, Phi_15, Phi_20),
+	   pick a squarefree prime with the fewest irreducible factors and no
+	   linear roots, then factor mod q and combine per-factor roots via CRT. */
 
 	uint32 i;
-	uint32 q, start_q;
+	uint32 q = 0, start_q;
+	uint32 nroots = 0;
+	int logged_crt = 0;
 
+	*num_roots_out = 0;
 	alg_poly->degree++;
-
-	/* find a prime q for which mp_alg_poly mod q is
-	   irreducible. The starting value to try was passed in */
 
 	start_q = mpz_get_ui(q_out);
 
 	for (i = 0; i < ISQRT_NUM_ATTEMPTS; i++) {
-		if (get_prime_for_sqrt(alg_poly, start_q + 1, &q)) {
-			if (start_q > 150) {
-				logprintf(obj, "warning: no irreducible prime "
-					"found, switching to small primes\n");
-				start_q = 50;
-				/* for octics, even mod 13 works and 
-				   is resonably fast */
-				if (alg_poly->degree > 6) 
-					start_q = 12;
+		if (get_prime_for_sqrt(alg_poly, start_q + 1, &q) == 0) {
+			nroots = inv_sqrt_mod_q_all(init_roots, max_roots, prod,
+					alg_poly, q, &obj->seed1, &obj->seed2);
+			if (nroots > 0)
+				break;
+			start_q = q;
+			continue;
+		}
+
+		/* no irreducible prime found in 100 tries: pick a squarefree
+		   prime with no linear roots and minimal factor count */
+		if (!logged_crt) {
+			logprintf(obj, "note: no irreducible prime found, "
+				"factoring mod q for CRT square roots\n");
+			logged_crt = 1;
+		}
+
+		{
+			prime_sieve_t ps;
+			uint32 j, best_q = 0, best_k = 0, last_q = start_q + 1;
+
+			init_prime_sieve(&ps, start_q + 1, (uint32)(-1));
+			for (j = 0; j < 100; j++) {
+				uint32 tmp_q = get_next_prime(&ps);
+				uint32 roots[MAX_POLY_DEGREE];
+				uint32 high_coeff = 0, k;
+
+				last_q = tmp_q;
+				if (poly_get_zeros(roots, alg_poly, tmp_q,
+						&high_coeff, 1) > 0 ||
+				    high_coeff == 0)
+					continue;
+
+				k = count_poly_factors_mod_q(alg_poly, tmp_q,
+						&obj->seed1, &obj->seed2);
+				if (k >= 2 && (best_k == 0 || k < best_k)) {
+					best_k = k;
+					best_q = tmp_q;
+					if (k == 2)
+						break;
+				}
+			}
+			free_prime_sieve(&ps);
+
+			if (best_q == 0) {
+				start_q = last_q;
 				continue;
 			}
+			q = best_q;
+			nroots = inv_sqrt_mod_q_all(init_roots, max_roots, prod,
+					alg_poly, q, &obj->seed1, &obj->seed2);
+			if (nroots > 0)
+				break;
+			start_q = q;
 		}
-
-		/* find the reciprocal square root mod q, or try
-		   another q if this fails */
-
-		if (inv_sqrt_mod_q(isqrt_mod_q, prod, 
-				alg_poly, q, &obj->seed1, &obj->seed2)) {
-			break;
-		}
-		start_q = q;
 	}
 
 	alg_poly->degree--;
 
-	if (i == ISQRT_NUM_ATTEMPTS) {
+	if (nroots == 0) {
 		logprintf(obj, "error: cannot recover square root mod q\n");
 		return 0;
 	}
 
-	logprintf(obj, "initial square root is modulo %u\n", q);
+	if (nroots > 1)
+		logprintf(obj, "initial square root is modulo %u (%u CRT roots)\n",
+				q, nroots);
+	else
+		logprintf(obj, "initial square root is modulo %u\n", q);
+	*num_roots_out = nroots;
 	mpz_set_ui(q_out, (unsigned long)q);
 	return 1;
 }
 
 /*-------------------------------------------------------------------*/
 static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
-			mpz_poly_t *prod, mpz_poly_t *isqrt_mod_q, 
+			mpz_poly_t *prod, mpz_poly_t *init_roots,
+			uint32 num_roots, mpz_poly_t *isqrt_mod_q,
 			mpz_t q, void **gpu_io) {
 
 	/* the main q-adic Newton iteration. On input, isqrt_mod_q
@@ -1412,220 +1455,179 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 	mpz_set_ui(q, (unsigned long)i);
 	mpz_realloc2(q, 33);
 
-	/* do the main iteration.
-
-	   tmp_poly lives across it rather than inside. Built and torn
-	   down every step it is several gigabytes of mmap, munmap and
-	   first touch faulting per iteration at the sizes this reaches,
-	   all of it between two bursts of work on the card. Nothing
-	   here reads it before writing it: every path either swaps a
-	   residue in or reduces prod(x) into it, and sets the degree */
+	/* do the main iteration across each CRT starting root, reusing
+	   prod, qs[], chain[], and the GPU context on retries. */
 
 	mpz_poly_init(&tmp_poly);
+	{
+		uint32 r_idx;
+		int chain_freed = 0;
+		uint32 converged = 0;
+		mpz_ptr final_q = num_iter ? qs[num_iter - 1] : q;
 
-	for (i = 0; i < num_iter; i++) {
+		for (r_idx = 0; r_idx < num_roots; r_idx++) {
+			int is_last = (r_idx + 1 == num_roots);
 
-		/* the next modulus, computed once when the count was
-		   taken. Swapped rather than copied, and the slot is
-		   not wanted again */
-
-		mpz_swap(q, qs[i]);
-
-		/* compute prod(x) * (previous R)^2 */
-
-		/* each of these runs on the card when it can and on the
-		   CPU when it cannot, decided per call rather than once:
-		   the early steps are too small to be worth a transform,
-		   and a context that has failed its own check turns
-		   itself off for the rest of the lift */
-
-		t0 = sqrt_prof.on ? prof_now() : 0;
-		if (chain != NULL && i + 1 < num_iter) {
-
-			/* handed over rather than copied, and freed here:
-			   the chain is read once, bottom to top */
-
-			for (j = 0; j <= chain[i].degree; j++)
-				mpz_swap(tmp_poly.coeff[j],
-						chain[i].coeff[j]);
-			tmp_poly.degree = chain[i].degree;
-			mpz_poly_free(chain + i);
-		}
-		else if (sqrt_gpu_mod_q(gpu, prod, q, &tmp_poly))
-			mpz_poly_mod_q(prod, q, &tmp_poly);
-		else if (sqrt_prof.on)
-			sqrt_prof.lift_modq_gpu++;
-		if (sqrt_prof.on) {
-			t1 = prof_now();
-			sqrt_prof.lift_modq += t1 - t0;
-			t0 = t1;
-		}
-
-		if (sqrt_gpu_mul_mod_q(gpu, &tmp_poly, isqrt_mod_q,
-					alg_poly, q, 0)) {
-			mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 0, 1);
-			mpz_poly_mod_q(&tmp_poly, q, &tmp_poly);
-		}
-
-		/* the second one carries (3 - x) / 2 mod q out with it:
-		   the result is resident when the reduction finishes, and
-		   the host would otherwise take four passes over the whole
-		   polynomial on as many threads as it has coefficients */
-
-		halved = 0;
-		if (sqrt_gpu_mul_mod_q(gpu, &tmp_poly, isqrt_mod_q,
-					alg_poly, q, 1)) {
-			mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 0, 1);
-			mpz_poly_mod_q(&tmp_poly, q, &tmp_poly);
-		}
-		else {
-			halved = 1;
-		}
-
-		/* compute ( (3 - that) / 2 ) mod q */
-
-		if (!halved) {
-		mpz_sub_ui(tmp_poly.coeff[0], tmp_poly.coeff[0], 
-				(unsigned long)3);
-
-#pragma omp parallel for
-		for (j = 0; j <= tmp_poly.degree; j++) {
-
-			mpz_t *c = tmp_poly.coeff + j;
-
-			if (mpz_sgn(*c) != 0) {
-				mpz_neg(*c, *c);
-				if (mpz_tstbit(*c, (unsigned long)0))
-					mpz_add(*c, *c, q);
-				mpz_tdiv_q_2exp(*c, *c, (unsigned long)1);
-			}
-		}
-		}
-
-		/* finally, compute the new R(x) by multiplying the
-		   result above by the old R(x) */
-
-		/* this one cannot fuse: it writes somewhere other than
-		   its first operand, and the CPU version also frees p2
-		   as it consumes it */
-
-		if (sqrt_gpu_mul_mod_q(gpu, &tmp_poly, isqrt_mod_q,
-					alg_poly, q, 0)) {
-			mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 1, 1);
-			mpz_poly_mod_q(&tmp_poly, q, isqrt_mod_q);
-		}
-		else {
-			for (j = 0; j <= tmp_poly.degree; j++)
+			for (j = 0; j <= init_roots[r_idx].degree; j++)
 				mpz_set(isqrt_mod_q->coeff[j],
-					tmp_poly.coeff[j]);
-			isqrt_mod_q->degree = tmp_poly.degree;
-		}
-		if (sqrt_prof.on) {
-			sqrt_prof.lift_mul += prof_now() - t0;
-			sqrt_prof.lift_steps++;
-			logprintf(obj, "  lift step %2u: q %8.3lf Mbit, prod mod q %7.2lf s%s, multiplies %7.2lf s\n",
-					i, (double)mpz_sizeinbase(q, 2) / 1e6,
-					sqrt_prof.lift_modq - prev_modq,
-					(sqrt_prof.lift_modq_gpu > prev_gpu) ?
-						" (gpu)" : "",
-					sqrt_prof.lift_mul - prev_mul);
-			prev_modq = sqrt_prof.lift_modq;
-			prev_mul = sqrt_prof.lift_mul;
-			prev_gpu = sqrt_prof.lift_modq_gpu;
-		}
-	}
-	mpz_poly_free(&tmp_poly);
+					init_roots[r_idx].coeff[j]);
+			isqrt_mod_q->degree = init_roots[r_idx].degree;
+			for (; j <= MAX_POLY_DEGREE; j++)
+				mpz_set_ui(isqrt_mod_q->coeff[j], 0);
 
-	/* the loop hands each residue over and frees it as it climbs,
-	   and has no way out before the top, so what is left here is
-	   the array itself. free(NULL) if it was never built */
+			for (i = 0; i < num_iter; i++) {
+				mpz_t *qi = &qs[i];
 
-	free(chain);
-	for (j = 0; j < num_iter; j++)
-		mpz_clear(qs[j]);
-	free(qs);
+				t0 = sqrt_prof.on ? prof_now() : 0;
+				if (chain != NULL && i + 1 < num_iter) {
+					if (is_last) {
+						for (j = 0; j <= chain[i].degree; j++)
+							mpz_swap(tmp_poly.coeff[j],
+								 chain[i].coeff[j]);
+						tmp_poly.degree = chain[i].degree;
+						mpz_poly_free(chain + i);
+					}
+					else {
+						for (j = 0; j <= chain[i].degree; j++)
+							mpz_set(tmp_poly.coeff[j],
+								chain[i].coeff[j]);
+						tmp_poly.degree = chain[i].degree;
+					}
+				}
+				else if (sqrt_gpu_mod_q(gpu, prod, *qi, &tmp_poly))
+					mpz_poly_mod_q(prod, *qi, &tmp_poly);
+				else if (sqrt_prof.on)
+					sqrt_prof.lift_modq_gpu++;
+				if (sqrt_prof.on) {
+					t1 = prof_now();
+					sqrt_prof.lift_modq += t1 - t0;
+					t0 = t1;
+				}
 
-	if (sqrt_prof.on) {
-		double tot = sqrt_prof.lift_modq + sqrt_prof.lift_mul +
-				sqrt_prof.lift_chain;
+				if (sqrt_gpu_mul_mod_q(gpu, &tmp_poly, isqrt_mod_q,
+							alg_poly, *qi, 0)) {
+					mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 0, 1);
+					mpz_poly_mod_q(&tmp_poly, *qi, &tmp_poly);
+				}
 
-		logprintf(obj, "lift: %u steps, chain %.1lf s (%.1lf%%), prod mod q %.1lf s (%.1lf%%, %u on the card), multiplies %.1lf s (%.1lf%%)\n",
-				sqrt_prof.lift_steps, sqrt_prof.lift_chain,
-				100.0 * sqrt_prof.lift_chain / (tot + 1e-9),
-				sqrt_prof.lift_modq,
-				100.0 * sqrt_prof.lift_modq / (tot + 1e-9),
-				sqrt_prof.lift_modq_gpu, sqrt_prof.lift_mul,
-				100.0 * sqrt_prof.lift_mul / (tot + 1e-9));
-	}
+				halved = 0;
+				if (sqrt_gpu_mul_mod_q(gpu, &tmp_poly, isqrt_mod_q,
+							alg_poly, *qi, 1)) {
+					mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 0, 1);
+					mpz_poly_mod_q(&tmp_poly, *qi, &tmp_poly);
+				}
+				else {
+					halved = 1;
+				}
 
-	/* attempt to compute the square root. 
-	   First multiply R(x) by prod(x), deleting prod(x) 
-	   since we won't need it beyond this point.
-
-	   No splitting, for the reason multiply_relations() gives: this is
-	   a memory peak, with prod(x), R(x) and the accumulators all live,
-	   and mpz_mul_par() holds about three times an operand in
-	   temporaries for each of the d1+1 coefficients it splits at once.
-
-	   That is the whole reason. The operands here are not lopsided:
-	   the mod q before the Newton loop leaves prod(x) the size of q,
-	   which is what R(x) is too, so this multiply has the same shape
-	   as the ones inside the loop -- and those do split. It is a trade
-	   made only where the peak is, not a point where splitting stops
-	   paying. */
-
-	mpz_poly_mul(isqrt_mod_q, prod, alg_poly, 1, 0);
-	mpz_poly_mod_q(isqrt_mod_q, q, isqrt_mod_q);
-
-	/* this is a little tricky. Up until now we've
-	   been working modulo big numbers, but the coef-
-	   ficients of the square root are just integers,
-	   and may be negative. Negative numbers mod q
-	   have a numerical value near that of +q, but we
-	   want the square root to have a negative coef-
-	   ficient in that case. Hence, if the top
-	   few words of any coefficent of the square root
-	   match the top few words of q, we assume this
-	   coefficient is negative and subtract q from it.
-
-	   Theoretically we could be wrong, and the 
-	   coefficient really is supposed to be a big 
-	   positive number near q in size. However, if
-	   q is thousands of bits larger than the size we
-	   expect for the square root coefficients, this
-	   is so unlikely that it's not worth worrying about */
+				if (!halved) {
+				mpz_sub_ui(tmp_poly.coeff[0], tmp_poly.coeff[0],
+						(unsigned long)3);
 
 #pragma omp parallel for
-	for (i = 0; i <= isqrt_mod_q->degree; i++) {
-		mpz_t *c = isqrt_mod_q->coeff + i;
-		size_t limbs = mpz_size(*c);
+				for (j = 0; j <= tmp_poly.degree; j++) {
+					mpz_t *c = tmp_poly.coeff + j;
+					if (mpz_sgn(*c) != 0) {
+						mpz_neg(*c, *c);
+						if (mpz_tstbit(*c, (unsigned long)0))
+							mpz_add(*c, *c, *qi);
+						mpz_tdiv_q_2exp(*c, *c, (unsigned long)1);
+					}
+				}
+				}
 
-		if (limbs == mpz_size(q) &&
-		    mpz_getlimbn(*c, (mp_size_t)(limbs-1)) ==
-			mpz_getlimbn(q, (mp_size_t)(limbs-1)) &&
-		    mpz_getlimbn(*c, (mp_size_t)(limbs-2)) ==
-			mpz_getlimbn(q, (mp_size_t)(limbs-2)) &&
-		    mpz_getlimbn(*c, (mp_size_t)(limbs-3)) ==
-			mpz_getlimbn(q, (mp_size_t)(limbs-3))) { 
-			mpz_sub(*c, *c, q);
+				if (sqrt_gpu_mul_mod_q(gpu, &tmp_poly, isqrt_mod_q,
+							alg_poly, *qi, 0)) {
+					mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 1, 1);
+					mpz_poly_mod_q(&tmp_poly, *qi, isqrt_mod_q);
+				}
+				else {
+					for (j = 0; j <= tmp_poly.degree; j++)
+						mpz_set(isqrt_mod_q->coeff[j],
+							tmp_poly.coeff[j]);
+					isqrt_mod_q->degree = tmp_poly.degree;
+				}
+				if (sqrt_prof.on) {
+					sqrt_prof.lift_mul += prof_now() - t0;
+					sqrt_prof.lift_steps++;
+					logprintf(obj, "  lift step %2u: q %8.3lf Mbit, prod mod q %7.2lf s%s, multiplies %7.2lf s\n",
+							i, (double)mpz_sizeinbase(*qi, 2) / 1e6,
+							sqrt_prof.lift_modq - prev_modq,
+							(sqrt_prof.lift_modq_gpu > prev_gpu) ?
+								" (gpu)" : "",
+							sqrt_prof.lift_mul - prev_mul);
+					prev_modq = sqrt_prof.lift_modq;
+					prev_mul = sqrt_prof.lift_mul;
+					prev_gpu = sqrt_prof.lift_modq_gpu;
+				}
+			}
+			if (is_last && chain != NULL && num_iter > 1)
+				chain_freed = 1;
+
+			mpz_poly_mul(isqrt_mod_q, prod, alg_poly, is_last ? 1 : 0, 0);
+			mpz_poly_mod_q(isqrt_mod_q, final_q, isqrt_mod_q);
+
+#pragma omp parallel for
+			for (i = 0; i <= isqrt_mod_q->degree; i++) {
+				mpz_t *c = isqrt_mod_q->coeff + i;
+				size_t limbs = mpz_size(*c);
+
+				if (limbs == mpz_size(final_q) &&
+				    mpz_getlimbn(*c, (mp_size_t)(limbs-1)) ==
+					mpz_getlimbn(final_q, (mp_size_t)(limbs-1)) &&
+				    mpz_getlimbn(*c, (mp_size_t)(limbs-2)) ==
+					mpz_getlimbn(final_q, (mp_size_t)(limbs-2)) &&
+				    mpz_getlimbn(*c, (mp_size_t)(limbs-3)) ==
+					mpz_getlimbn(final_q, (mp_size_t)(limbs-3))) {
+					mpz_sub(*c, *c, final_q);
+				}
+			}
+
+			mpz_poly_bits(isqrt_mod_q, &prod_bits, &prod_max_bits);
+			if (prod_bits < (isqrt_mod_q->degree + 1) *
+					mpz_sizeinbase(final_q, 2) - 100) {
+				if (num_roots > 1)
+					logprintf(obj, "square root: converged on CRT root %u of %u\n",
+							r_idx + 1, num_roots);
+				converged = 1;
+				break;
+			}
+			if (num_roots > 1)
+				logprintf(obj, "square root: CRT root %u of %u did not converge\n",
+						r_idx + 1, num_roots);
 		}
-	}
 
-	/* another heuristic: we will assume the Newton
-	   iteration has converged if, after applying the
-	   correction above for negative square root
-	   coefficients, the total number of bits in the 
-	   coefficients of the resulting polynomial is
-	   much smaller than we would expect from random
-	   polynomials modulo q */
+		mpz_poly_free(&tmp_poly);
+		if (chain != NULL) {
+			if (!chain_freed) {
+				for (j = 0; j + 1 < num_iter; j++)
+					mpz_poly_free(chain + j);
+			}
+			free(chain);
+		}
+		for (j = 0; j < num_iter; j++)
+			mpz_clear(qs[j]);
+		free(qs);
 
-	mpz_poly_bits(isqrt_mod_q, &prod_bits, &prod_max_bits);
-	if (prod_bits >= (isqrt_mod_q->degree + 1) * 
-				mpz_sizeinbase(q, 2) - 100) {
-		logprintf(obj, "Newton iteration failed to converge\n");
-		return 0;
+		if (sqrt_prof.on) {
+			double tot = sqrt_prof.lift_modq + sqrt_prof.lift_mul +
+					sqrt_prof.lift_chain;
+
+			logprintf(obj, "lift: %u steps, chain %.1lf s (%.1lf%%), prod mod q %.1lf s (%.1lf%%, %u on the card), multiplies %.1lf s (%.1lf%%)\n",
+					sqrt_prof.lift_steps, sqrt_prof.lift_chain,
+					100.0 * sqrt_prof.lift_chain / (tot + 1e-9),
+					sqrt_prof.lift_modq,
+					100.0 * sqrt_prof.lift_modq / (tot + 1e-9),
+					sqrt_prof.lift_modq_gpu, sqrt_prof.lift_mul,
+					100.0 * sqrt_prof.lift_mul / (tot + 1e-9));
+		}
+
+		if (!converged) {
+			logprintf(obj, "Newton iteration failed to converge\n");
+			return 0;
+		}
+		return 1;
 	}
-	return 1;
 }
 
 /*-------------------------------------------------------------------*/
@@ -1678,6 +1680,8 @@ void alg_square_root(msieve_obj *obj, mpz_poly_t *alg_poly,
 	mpz_poly_t d_alg_poly;
 	mpz_poly_t prod;
 	mpz_poly_t alg_sqrt;
+	mpz_poly_t *init_roots;
+	uint32 num_init_roots = 0;
 	relation_prod_t prodinfo;
 	double log2_prodsize;
 	mpz_t q;
@@ -1688,6 +1692,9 @@ void alg_square_root(msieve_obj *obj, mpz_poly_t *alg_poly,
 	mpz_poly_init(&d_alg_poly);
 	mpz_poly_init(&prod);
 	mpz_poly_init(&alg_sqrt);
+	init_roots = (mpz_poly_t *)xcalloc(MAX_CRT_SQRT, sizeof(mpz_poly_t));
+	for (i = 0; i < MAX_CRT_SQRT; i++)
+		mpz_poly_init(init_roots + i);
 
 	if (mpz_cmp_ui(alg_poly->coeff[alg_poly->degree], 1) != 0) {
 		printf("error: sqrt requires input poly to be monic\n");
@@ -1793,21 +1800,24 @@ void alg_square_root(msieve_obj *obj, mpz_poly_t *alg_poly,
 
 	mpz_set_d(q, (uint32)pow(2.0, log2_prodsize) + 1);
 
-	/* get the initial inverse square root */
+	/* get the initial inverse square root(s) */
 
-	if (!get_initial_inv_sqrt(obj, alg_poly, 
-				&prod, &alg_sqrt, q)) {
+	if (!get_initial_inv_sqrt(obj, alg_poly, &prod,
+				init_roots, MAX_CRT_SQRT, &num_init_roots, q)) {
 		goto finished;
 	}
 
 	/* compute the actual square root */
 
-	if (get_final_sqrt(obj, alg_poly, &prod, &alg_sqrt, q,
-				&prodinfo.gpu))
+	if (get_final_sqrt(obj, alg_poly, &prod, init_roots, num_init_roots,
+				&alg_sqrt, q, &prodinfo.gpu))
 		convert_to_integer(&alg_sqrt, n, c, m1, m0, sqrt_a);
 
 finished:
 	sqrt_gpu_free(prodinfo.gpu);
+	for (i = 0; i < MAX_CRT_SQRT; i++)
+		mpz_poly_free(init_roots + i);
+	free(init_roots);
 	mpz_poly_free(&prod);
 	mpz_poly_free(&alg_sqrt);
 	mpz_poly_free(&d_alg_poly);

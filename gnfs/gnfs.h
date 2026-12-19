@@ -129,6 +129,26 @@ uint32 inv_sqrt_mod_q(mpz_poly_t *res, mpz_poly_t *s_in,
 			mpz_poly_t *f_in, uint32 q, 
 			uint32 *rand_seed1, uint32 *rand_seed2);
 
+/* maximum number of CRT square roots for degree <= MAX_POLY_DEGREE
+   (2^(k-1) for k irreducible factors, up to 2^(MAX_POLY_DEGREE-1)) */
+
+#define MAX_CRT_SQRT (1 << (MAX_POLY_DEGREE - 1))
+
+/* count distinct irreducible factors of f_in mod q (0 if f_in is not
+   squarefree mod q, drops degree mod q, or factoring fails) */
+
+uint32 count_poly_factors_mod_q(mpz_poly_t *f_in, uint32 q,
+			uint32 *rand_seed1, uint32 *rand_seed2);
+
+/* compute up to max_roots sign-distinct inverse square roots of s_in
+   mod (f_in, q) by factoring f_in mod q via Cantor-Zassenhaus and
+   combining per-factor roots via CRT. Returns number of roots stored
+   in roots_out (2^(k-1) for k factors), or 0 on failure. */
+
+uint32 inv_sqrt_mod_q_all(mpz_poly_t *roots_out, uint32 max_roots,
+			mpz_poly_t *s_in, mpz_poly_t *f_in, uint32 q,
+			uint32 *rand_seed1, uint32 *rand_seed2);
+
 /*---------------------- factor base stuff ---------------------------*/
 
 /* general entry in the factor base */

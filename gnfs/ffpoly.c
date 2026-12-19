@@ -1082,3 +1082,490 @@ finished:
 	/* no luck; give up */
 	return 0;
 }
+
+
+/*------------------------------------------------------------------*/
+static void poly_sub(poly_t res, poly_t a, poly_t b, uint32 p) {
+
+	uint32 i;
+
+	if (a->degree < b->degree) {
+		for (i = 0; i <= a->degree; i++)
+			res->coef[i] = mp_modsub_1(a->coef[i], b->coef[i], p);
+		for (; i <= b->degree; i++)
+			res->coef[i] = mp_modsub_1(0, b->coef[i], p);
+		res->degree = b->degree;
+	}
+	else {
+		for (i = 0; i <= b->degree; i++)
+			res->coef[i] = mp_modsub_1(a->coef[i], b->coef[i], p);
+		for (; i <= a->degree; i++)
+			res->coef[i] = a->coef[i];
+		res->degree = a->degree;
+	}
+	poly_fix_degree(res);
+}
+
+/*------------------------------------------------------------------*/
+static void poly_mul_unreduced(poly_t res, poly_t a, poly_t b, uint32 p) {
+
+	uint32 i, j;
+	poly_t prod;
+
+	memset(prod, 0, sizeof(prod[0]));
+	for (i = 0; i <= a->degree; i++) {
+		if (a->coef[i] == 0)
+			continue;
+		for (j = 0; j <= b->degree; j++) {
+			uint32 c = mp_modmul_1(a->coef[i], b->coef[j], p);
+			prod->coef[i + j] = mp_modadd_1(prod->coef[i + j], c, p);
+		}
+	}
+	prod->degree = a->degree + b->degree;
+	poly_fix_degree(prod);
+	poly_cp(res, prod);
+}
+
+/*------------------------------------------------------------------*/
+static void poly_deriv(poly_t res, poly_t a, uint32 p) {
+
+	uint32 i;
+	poly_t tmp;
+
+	if (a->degree == 0) {
+		tmp->degree = 0;
+		tmp->coef[0] = 0;
+		poly_cp(res, tmp);
+		return;
+	}
+	for (i = 1; i <= a->degree; i++)
+		tmp->coef[i - 1] = mp_modmul_1(a->coef[i], i % p, p);
+	tmp->degree = a->degree - 1;
+	poly_fix_degree(tmp);
+	poly_cp(res, tmp);
+}
+
+/*------------------------------------------------------------------*/
+static void poly_divmod(poly_t quot, poly_t rem,
+			poly_t a, poly_t b, uint32 p) {
+
+	poly_t q, r, bm;
+	uint32 inv_lc;
+	int32 db = (int32)b->degree;
+
+	poly_cp(r, a);
+	memset(q, 0, sizeof(q[0]));
+	if ((int32)r->degree < db) {
+		poly_cp(quot, q);
+		poly_cp(rem, r);
+		return;
+	}
+
+	inv_lc = mp_modinv_1(b->coef[db], p);
+	poly_make_monic(bm, b, p);
+	q->degree = r->degree - (uint32)db;
+
+	while ((int32)r->degree >= db && (r->degree > 0 || r->coef[0] != 0)) {
+		uint32 shift = r->degree - (uint32)db;
+		uint32 msw = r->coef[r->degree];
+		int32 i;
+
+		q->coef[shift] = mp_modmul_1(msw, inv_lc, p);
+		r->coef[r->degree] = 0;
+		for (i = db - 1; i >= 0; i--) {
+			uint32 c = mp_modmul_1(msw, bm->coef[i], p);
+			r->coef[shift + (uint32)i] =
+				mp_modsub_1(r->coef[shift + (uint32)i], c, p);
+		}
+		poly_fix_degree(r);
+	}
+	poly_fix_degree(q);
+	poly_cp(quot, q);
+	poly_cp(rem, r);
+}
+
+/*------------------------------------------------------------------*/
+static void poly_extgcd(poly_t g_out, poly_t u_out, poly_t v_out,
+			poly_t a, poly_t b, uint32 p) {
+
+	poly_t r0, r1, s0, s1, t0, t1;
+
+	poly_cp(r0, a);
+	poly_cp(r1, b);
+	memset(s0, 0, sizeof(s0[0])); s0->coef[0] = 1;
+	memset(s1, 0, sizeof(s1[0]));
+	memset(t0, 0, sizeof(t0[0]));
+	memset(t1, 0, sizeof(t1[0])); t1->coef[0] = 1;
+
+	while (r1->degree > 0 || r1->coef[0] != 0) {
+		poly_t q, r2, tmp, s2, t2;
+
+		poly_divmod(q, r2, r0, r1, p);
+		poly_mul_unreduced(tmp, q, s1, p);
+		poly_sub(s2, s0, tmp, p);
+		poly_mul_unreduced(tmp, q, t1, p);
+		poly_sub(t2, t0, tmp, p);
+
+		poly_cp(r0, r1); poly_cp(r1, r2);
+		poly_cp(s0, s1); poly_cp(s1, s2);
+		poly_cp(t0, t1); poly_cp(t1, t2);
+	}
+
+	if (r0->degree > 0 || r0->coef[0] != 0) {
+		uint32 inv_lc = mp_modinv_1(r0->coef[r0->degree], p);
+		uint32 i;
+		for (i = 0; i <= r0->degree; i++)
+			r0->coef[i] = mp_modmul_1(r0->coef[i], inv_lc, p);
+		for (i = 0; i <= s0->degree; i++)
+			s0->coef[i] = mp_modmul_1(s0->coef[i], inv_lc, p);
+		for (i = 0; i <= t0->degree; i++)
+			t0->coef[i] = mp_modmul_1(t0->coef[i], inv_lc, p);
+	}
+	poly_cp(g_out, r0);
+	poly_cp(u_out, s0);
+	poly_cp(v_out, t0);
+}
+
+/*------------------------------------------------------------------*/
+static void poly_pow_mpz(poly_t res, poly_t base, mpz_t exp,
+			 poly_t mod, uint32 p) {
+
+	poly_t acc, b;
+	int32 i;
+
+	memset(acc, 0, sizeof(acc[0]));
+	acc->coef[0] = 1;
+	poly_mod(b, base, mod, p);
+
+	for (i = (int32)mpz_sizeinbase(exp, 2) - 1; i >= 0; i--) {
+		poly_modmul(acc, acc, acc, mod, p);
+		if (mpz_tstbit(exp, (unsigned long)i))
+			poly_modmul(acc, acc, b, mod, p);
+	}
+	poly_cp(res, acc);
+}
+
+/*------------------------------------------------------------------*/
+#define MAX_EDF_RETRIES 200
+
+static uint32 poly_edf(poly_t *factors, uint32 *nf, poly_t h_in,
+		       uint32 d, uint32 p,
+		       uint32 *rand_seed1, uint32 *rand_seed2) {
+
+	poly_t stack[MAX_POLY_DEGREE];
+	uint32 sp = 0;
+	mpz_t exp;
+
+	poly_make_monic(stack[sp], h_in, p);
+	sp++;
+
+	mpz_init_set_ui(exp, p);
+	mpz_pow_ui(exp, exp, d);
+	mpz_sub_ui(exp, exp, 1);
+	mpz_tdiv_q_2exp(exp, exp, 1);
+
+	while (sp > 0) {
+		poly_t h, a, g, q_tmp, r_tmp;
+		uint32 tries, j;
+
+		poly_cp(h, stack[--sp]);
+		if (h->degree == d) {
+			poly_cp(factors[(*nf)++], h);
+			continue;
+		}
+		if (h->degree < d || (h->degree % d) != 0) {
+			mpz_clear(exp);
+			return 0;
+		}
+
+		for (tries = 0; tries < MAX_EDF_RETRIES; tries++) {
+			for (j = 0; j < h->degree; j++)
+				a->coef[j] = get_rand(rand_seed1, rand_seed2) % p;
+			a->degree = h->degree - 1;
+			poly_fix_degree(a);
+			if (a->degree == 0 && a->coef[0] == 0)
+				continue;
+
+			poly_cp(g, a);
+			poly_gcd(g, h, p);
+			poly_make_monic(g, g, p);
+			if (g->degree > 0 && g->degree < h->degree)
+				break;
+
+			poly_pow_mpz(g, a, exp, h, p);
+			g->coef[0] = mp_modsub_1(g->coef[0], 1, p);
+			poly_fix_degree(g);
+			poly_gcd(g, h, p);
+			poly_make_monic(g, g, p);
+			if (g->degree > 0 && g->degree < h->degree)
+				break;
+		}
+
+		if (tries == MAX_EDF_RETRIES) {
+			mpz_clear(exp);
+			return 0;
+		}
+
+		poly_divmod(q_tmp, r_tmp, h, g, p);
+		if (r_tmp->degree > 0 || r_tmp->coef[0] != 0) {
+			mpz_clear(exp);
+			return 0;
+		}
+		poly_make_monic(q_tmp, q_tmp, p);
+		poly_cp(stack[sp++], g);
+		poly_cp(stack[sp++], q_tmp);
+	}
+
+	mpz_clear(exp);
+	return 1;
+}
+
+/*------------------------------------------------------------------*/
+static uint32 poly_factor_mod_q(poly_t *factors, uint32 *nf,
+				mpz_poly_t *f_in, uint32 p,
+				uint32 *rand_seed1, uint32 *rand_seed2) {
+
+	poly_t f, df, h, xpoly, xpow, diff, g, q_tmp, r_tmp;
+	uint32 d, deg_sum = 0, i;
+
+	*nf = 0;
+	if (p < 5)
+		return 0;
+
+	poly_reduce_mod_p(f, f_in, p);
+	if (f->degree != (uint32)f_in->degree || f->degree == 0)
+		return 0;
+	poly_make_monic(f, f, p);
+
+	/* require squarefree mod p */
+	poly_deriv(df, f, p);
+	poly_cp(g, f);
+	poly_gcd(g, df, p);
+	if (g->degree > 0)
+		return 0;
+
+	memset(xpoly, 0, sizeof(xpoly[0]));
+	xpoly->degree = 1;
+	xpoly->coef[1] = 1;
+
+	poly_cp(h, f);
+	for (d = 1; d <= h->degree / 2; d++) {
+		poly_xpow_pd(xpow, p, d, h);
+		poly_sub(diff, xpow, xpoly, p);
+		poly_cp(g, h);
+		poly_gcd(g, diff, p);
+		poly_make_monic(g, g, p);
+		if (g->degree > 0) {
+			if (!poly_edf(factors, nf, g, d, p,
+				      rand_seed1, rand_seed2))
+				return 0;
+			poly_divmod(q_tmp, r_tmp, h, g, p);
+			if (r_tmp->degree > 0 || r_tmp->coef[0] != 0)
+				return 0;
+			poly_make_monic(h, q_tmp, p);
+		}
+	}
+	if (h->degree > 0) {
+		poly_make_monic(h, h, p);
+		poly_cp(factors[(*nf)++], h);
+	}
+
+	for (i = 0; i < *nf; i++)
+		deg_sum += factors[i]->degree;
+	if (*nf == 0 || deg_sum != f->degree)
+		return 0;
+	return 1;
+}
+
+/*------------------------------------------------------------------*/
+static uint32 inv_sqrt_irred_mod_q(poly_t res, poly_t s_in, poly_t f_irred,
+				   uint32 q, uint32 *rand_seed1,
+				   uint32 *rand_seed2) {
+
+	uint32 i, j;
+	mpz_t exponent;
+	poly_t f, s, y0, y1;
+
+	poly_make_monic(f, f_irred, q);
+	poly_mod(s, s_in, f, q);
+	if (s->degree == 0 && s->coef[0] == 0)
+		return 0;
+
+	/* fast path for degree-0 constant s mod irreducible f */
+	if (s->degree == 0) {
+		uint32 a = s->coef[0];
+		uint32 inv_a = mp_modinv_1(a, q);
+		mpz_t inv_z, q_z;
+
+		if (f->degree == 1) {
+			/* a must be a QR mod q */
+			mpz_init_set_ui(inv_z, inv_a);
+			mpz_init_set_ui(q_z, q);
+			if (mpz_legendre(inv_z, q_z) != 1) {
+				mpz_clear(inv_z);
+				mpz_clear(q_z);
+				return 0;
+			}
+			memset(res, 0, sizeof(res[0]));
+			res->degree = 0;
+			res->coef[0] = mp_modsqrt_1(inv_a, q);
+			mpz_clear(inv_z);
+			mpz_clear(q_z);
+			if (mp_modmul_1(mp_modmul_1(res->coef[0], res->coef[0], q), a, q) != 1)
+				return 0;
+			return 1;
+		}
+	}
+
+	mpz_init_set_ui(exponent, q);
+	mpz_pow_ui(exponent, exponent, f->degree);
+
+	for (i = 0; i < NUM_ISQRT_RETRIES; i++) {
+		poly_t r0, r1;
+
+		for (j = 0; j < f->degree; j++)
+			r0->coef[j] = get_rand(rand_seed1, rand_seed2) % q;
+		r0->degree = f->degree - 1;
+		poly_fix_degree(r0);
+
+		memset(r1, 0, sizeof(r1[0]));
+		r1->degree = 0;
+		r1->coef[0] = q - 1;
+
+		poly_cp(y0, r0);
+		poly_cp(y1, r1);
+		for (j = mpz_sizeinbase(exponent, 2) - 2; j; j--) {
+			poly_t p0, p1, p2;
+
+			poly_modmul(p2, y1, y1, f, q);
+			poly_modmul(p2, p2, s, f, q);
+			poly_modmul(p1, y0, y1, f, q);
+			poly_add(p1, p1, p1, q);
+			poly_modmul(p0, y0, y0, f, q);
+			poly_add(p0, p0, p2, q);
+			poly_cp(y0, p0);
+			poly_cp(y1, p1);
+
+			if (!mpz_tstbit(exponent, j))
+				continue;
+
+			poly_modmul(p2, y1, r0, f, q);
+			poly_modmul(p1, y0, r1, f, q);
+			poly_add(p1, p1, p2, q);
+			poly_modmul(p2, y1, r1, f, q);
+			poly_modmul(p2, p2, s, f, q);
+			poly_modmul(p0, y0, r0, f, q);
+			poly_add(p0, p0, p2, q);
+			poly_cp(y0, p0);
+			poly_cp(y1, p1);
+		}
+
+		poly_modmul(y0, y1, y1, f, q);
+		poly_modmul(y0, y0, s, f, q);
+		if (y0->degree == 0 && y0->coef[0] == 1) {
+			mpz_clear(exponent);
+			poly_cp(res, y1);
+			return 1;
+		}
+	}
+
+	mpz_clear(exponent);
+	return 0;
+}
+
+/*------------------------------------------------------------------*/
+uint32 count_poly_factors_mod_q(mpz_poly_t *f_in, uint32 q,
+				uint32 *rand_seed1, uint32 *rand_seed2) {
+
+	poly_t factors[MAX_POLY_DEGREE];
+	uint32 nf = 0;
+
+	if (!poly_factor_mod_q(factors, &nf, f_in, q, rand_seed1, rand_seed2))
+		return 0;
+	return nf;
+}
+
+/*------------------------------------------------------------------*/
+uint32 inv_sqrt_mod_q_all(mpz_poly_t *roots_out, uint32 max_roots,
+			  mpz_poly_t *s_in, mpz_poly_t *f_in, uint32 q,
+			  uint32 *rand_seed1, uint32 *rand_seed2) {
+
+	poly_t f, s;
+	poly_t factors[MAX_POLY_DEGREE];
+	poly_t comp[MAX_POLY_DEGREE];
+	uint32 nf = 0, i, j, mask, nroots;
+
+	if (q < 5 || max_roots == 0)
+		return 0;
+
+	poly_reduce_mod_p(f, f_in, q);
+	poly_reduce_mod_p(s, s_in, q);
+	if (f->degree != (uint32)f_in->degree || f->degree == 0)
+		return 0;
+	poly_make_monic(f, f, q);
+
+	if (!poly_factor_mod_q(factors, &nf, f_in, q, rand_seed1, rand_seed2))
+		return 0;
+
+	nroots = 1u << (nf - 1);
+	if (nroots > max_roots)
+		return 0;
+
+	if (nf == 1) {
+		poly_t r0;
+		if (!inv_sqrt_irred_mod_q(r0, s, factors[0], q,
+					  rand_seed1, rand_seed2))
+			return 0;
+		roots_out[0].degree = r0->degree;
+		for (j = 0; j <= r0->degree; j++)
+			mpz_set_ui(roots_out[0].coeff[j], r0->coef[j]);
+		for (; j <= MAX_POLY_DEGREE; j++)
+			mpz_set_ui(roots_out[0].coeff[j], 0);
+		return 1;
+	}
+
+	/* compute per-factor inverse square root and CRT component c_i */
+	for (i = 0; i < nf; i++) {
+		poly_t ri, Mi, rem, g, inv_M, v_tmp, ei;
+
+		if (!inv_sqrt_irred_mod_q(ri, s, factors[i], q,
+					  rand_seed1, rand_seed2))
+			return 0;
+
+		poly_divmod(Mi, rem, f, factors[i], q);
+		if (rem->degree > 0 || rem->coef[0] != 0)
+			return 0;
+		poly_extgcd(g, inv_M, v_tmp, Mi, factors[i], q);
+		if (g->degree != 0 || g->coef[0] != 1)
+			return 0;
+
+		poly_modmul(ei, Mi, inv_M, f, q);
+		poly_modmul(comp[i], ri, ei, f, q);
+	}
+
+	/* fix sign of comp[0] to +, cycle signs of comp[1..nf-1] */
+	for (mask = 0; mask < nroots; mask++) {
+		poly_t acc, chk;
+
+		poly_cp(acc, comp[0]);
+		for (i = 1; i < nf; i++) {
+			if ((mask >> (i - 1)) & 1u)
+				poly_sub(acc, acc, comp[i], q);
+			else
+				poly_add(acc, acc, comp[i], q);
+		}
+
+		poly_modmul(chk, acc, acc, f, q);
+		poly_modmul(chk, chk, s, f, q);
+		if (chk->degree != 0 || chk->coef[0] != 1)
+			return 0;
+
+		roots_out[mask].degree = acc->degree;
+		for (j = 0; j <= acc->degree; j++)
+			mpz_set_ui(roots_out[mask].coeff[j], acc->coef[j]);
+		for (; j <= MAX_POLY_DEGREE; j++)
+			mpz_set_ui(roots_out[mask].coeff[j], 0);
+	}
+
+	return nroots;
+}
