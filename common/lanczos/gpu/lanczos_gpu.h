@@ -61,6 +61,7 @@ typedef struct {
 
 typedef struct {
 
+	msieve_obj *obj;
 	gpu_info_t *gpu_info;
 
 	CUcontext gpu_context;

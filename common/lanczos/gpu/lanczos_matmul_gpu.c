@@ -364,7 +364,7 @@ static size_t block_bytes(uint64 num_entries, uint32 num_rows) {
 }
 
 /*-------------------------------------------------------------------*/
-static void pack_matrix_block(block_row_t *b,
+static void pack_matrix_block(msieve_obj *obj, block_row_t *b,
 			entry_idx_t *entries, uint64 num_entries,
 			uint32 row_min, uint32 row_max,
 			uint32 col_min, uint32 col_max,
@@ -469,7 +469,7 @@ static void pack_matrix_block(block_row_t *b,
 	b->num_cols = col_max - col_min;
 	b->num_col_entries = (uint32)num_entries;
 	b->col_entries = b->row_entries = 0;
-	printf("%" PRIu64 " %u %u\n", num_entries, num_rows, b->blocksize);
+	infoprintf(obj, "%" PRIu64 " %u %u\n", num_entries, num_rows, b->blocksize);
 }
 
 /*-------------------------------------------------------------------*/
@@ -1048,7 +1048,7 @@ static void gpu_matrix_init(packed_matrix_t *p, block_plan_t *plan) {
 	   go onto the card as they are built, except those the plan
 	   streams, which are packed into host memory */
 
-	printf("converting matrix to CSR\n");
+	infoprintf(d->obj, "converting matrix to CSR\n");
 
 	d->num_block_rows = plan->num_forward;
 	d->block_rows = (block_row_t *)xcalloc(MAX(1, plan->num_forward),
@@ -1072,7 +1072,7 @@ static void gpu_matrix_init(packed_matrix_t *p, block_plan_t *plan) {
 
 		b->blocksize = blocksize;
 		b->start = plan->start[i];
-		pack_matrix_block(b, entries, num_entries,
+		pack_matrix_block(d->obj, b, entries, num_entries,
 				0, p->nrows,
 				b->start, b->start + blocksize,
 				0, streaming && plan->streamed[i]);
@@ -1104,7 +1104,7 @@ static void gpu_matrix_init(packed_matrix_t *p, block_plan_t *plan) {
 
 		b->blocksize = plan->size[k];
 		b->start = plan->start[k];
-		pack_matrix_block(b, entries, num_entries,
+		pack_matrix_block(d->obj, b, entries, num_entries,
 				0, p->ncols,
 				b->start, b->start + b->blocksize,
 				1, streaming && plan->streamed[k]);
@@ -1440,6 +1440,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 	}
 
 	p->extra = d = (gpudata_t *)xcalloc(1, sizeof(gpudata_t));
+	d->obj = obj;
 
 	d->gpu_info = gpu_info = (gpu_info_t *)xmalloc(sizeof(gpu_info_t));
 	memcpy(gpu_info, gpu_config.info + obj->which_gpu,
@@ -1689,7 +1690,7 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 			if (d->gpu_info->concurrent_managed_access)
 				d->use_cudamanaged = 2; /* can prefetch */
 			else d->use_cudamanaged = 1;
-			printf("Storing matrix in managed memory\n");
+			infoprintf(obj, "Storing matrix in managed memory\n");
 		}
 	}
 	
@@ -1995,7 +1996,7 @@ size_t packed_matrix_sizeof(packed_matrix_t *p) {
 	mem_use = vector_mem_bytes(p);
 
 	tot_mem_use = mem_use;
-	printf("vector memory use: %.1f MB\n", (double)mem_use/1048576);
+	infoprintf(d->obj, "vector memory use: %.1f MB\n", (double)mem_use/1048576);
 
 	/* and for the matrix */
 
@@ -2003,7 +2004,7 @@ size_t packed_matrix_sizeof(packed_matrix_t *p) {
 	mem_use = ((p->num_dense_rows + VBITS - 1) / VBITS) * p->ncols * sizeof(v_t);
 
 	tot_mem_use += mem_use;
-	printf("dense rows memory use: %.1f MB\n", (double)mem_use/1048576);
+	infoprintf(d->obj, "dense rows memory use: %.1f MB\n", (double)mem_use/1048576);
 
 	mem_use = 0;
 
@@ -2023,12 +2024,12 @@ size_t packed_matrix_sizeof(packed_matrix_t *p) {
 	mem_use += d->staging_bytes;
 
 	tot_mem_use += mem_use;
-	printf("sparse matrix memory use: %.1f MB\n", (double)mem_use/1048576);
+	infoprintf(d->obj, "sparse matrix memory use: %.1f MB\n", (double)mem_use/1048576);
 	if (d->num_slots > 0 && d->streamed_bytes == 0)
-		printf("streamed from host memory: 0.0 MB (blocks held in "
+		infoprintf(d->obj, "streamed from host memory: 0.0 MB (blocks held in "
 			"their staging buffers)\n");
 	else
-		printf("streamed from host memory: %.1f MB\n",
+		infoprintf(d->obj, "streamed from host memory: %.1f MB\n",
 				(double)d->streamed_bytes/1048576);
 
 	return tot_mem_use;

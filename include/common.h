@@ -405,6 +405,16 @@ void read_cycles(msieve_obj *obj,
 
 void logprintf(msieve_obj *obj, char *fmt, ...);
 
+/* emit informational output to stdout only (never to the logfile),
+   honoring MSIEVE_FLAG_LOG_TO_STDOUT and flushing immediately */
+
+#ifdef __GNUC__
+void infoprintf(msieve_obj *obj, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+#else
+void infoprintf(msieve_obj *obj, const char *fmt, ...);
+#endif
+
 /* convert an expression into an mp_t; returns 0 on
    success, negative value on failure */
 

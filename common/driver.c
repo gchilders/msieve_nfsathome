@@ -204,9 +204,7 @@ void msieve_run(msieve_obj *obj) {
 				MSIEVE_MINOR_VERSION,
 				MSIEVE_SVN_VERSION);
 	start_time = time(NULL);
-	if (obj->flags & MSIEVE_FLAG_LOG_TO_STDOUT) {
-		printf("%s", ctime(&start_time));
-	}
+	infoprintf(obj, "%s", ctime(&start_time));
 
 	logprintf(obj, "random seeds: %08x %08x\n", obj->seed1, obj->seed2);
 #ifdef HAVE_MPI
@@ -377,6 +375,19 @@ void logprintf(msieve_obj *obj, char *fmt, ...) {
 	if (obj->flags & MSIEVE_FLAG_LOG_TO_STDOUT) {
 		va_start(ap, fmt);
 		vfprintf(stdout, fmt, ap);
+		va_end(ap);
+	}
+}
+
+/*--------------------------------------------------------------------*/
+void infoprintf(msieve_obj *obj, const char *fmt, ...) {
+
+	va_list ap;
+
+	if (obj != NULL && (obj->flags & MSIEVE_FLAG_LOG_TO_STDOUT)) {
+		va_start(ap, fmt);
+		vfprintf(stdout, fmt, ap);
+		fflush(stdout);
 		va_end(ap);
 	}
 }

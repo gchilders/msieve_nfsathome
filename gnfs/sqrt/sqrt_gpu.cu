@@ -1366,7 +1366,7 @@ static int load_mod(gctx *c, mpz_poly_t *alg)
 		c->modneg[i] = (mpz_sgn(alg->coeff[i]) < 0);
 	}
 	c->have_mod = 1;
-	sqrt_infoprintf(c->obj, "square root: mod(x) has degree %u and "
+	infoprintf(c->obj, "square root: mod(x) has degree %u and "
 			"is %s\n", d, mpz_cmp_ui(alg->coeff[d], 1) == 0 ?
 				(char *)"monic" : (char *)"not monic");
 	return 0;
@@ -2155,7 +2155,7 @@ void *sqrt_gpu_init(msieve_obj *obj, uint64 max_q_bits, uint32 degree)
 	c->have_mu = 0;
 	c->have_mod = 0;
 
-	sqrt_infoprintf(obj, "square root: using GPU for the lift, %.1f GB of "
+	infoprintf(obj, "square root: using GPU for the lift, %.1f GB of "
 			"buffers for a modulus up to %" PRIu64 " bits\n",
 			(double)bytes / 1073741824.0, max_q_bits);
 	return c;
@@ -2607,7 +2607,7 @@ int sqrt_gpu_mul_mod_q(void *ctx, mpz_poly_t *p1, mpz_poly_t *p2,
 		else {
 			c->checked++;
 			if (c->checked == 2)
-				sqrt_infoprintf(c->obj, "square root: GPU lift "
+				infoprintf(c->obj, "square root: GPU lift "
 					"verified against CPU in %.2lf s, "
 					"continuing on the GPU\n",
 					gprof_now() - tcheck);
