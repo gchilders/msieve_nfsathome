@@ -1234,7 +1234,7 @@ static uint32 get_initial_inv_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 	start_q = mpz_get_ui(q_out);
 
 	for (i = 0; i < ISQRT_NUM_ATTEMPTS; i++) {
-		if (get_prime_for_sqrt(alg_poly, start_q + 1, &q) == 0) {
+		if (!logged_crt && get_prime_for_sqrt(alg_poly, start_q + 1, &q) == 0) {
 			nroots = inv_sqrt_mod_q_all(init_roots, max_roots, prod,
 					alg_poly, q, &obj->seed1, &obj->seed2);
 			if (nroots > 0)
@@ -1314,9 +1314,9 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 			uint32 num_roots, mpz_poly_t *isqrt_mod_q,
 			mpz_t q, void **gpu_io) {
 
-	/* the main q-adic Newton iteration. On input, isqrt_mod_q
-	   contains the starting value of the reciprocal square
-	   root R[0](x) of the polynomial prod(x). The iteration is
+	/* the main q-adic Newton iteration. On input, init_roots[0..num_roots-1]
+	   contains the starting values of the reciprocal square root R[0](x) of
+	   the polynomial prod(x) modulo q. The iteration is
 
 	   R[k](x) = R[k-1](x) * (3 - prod(x)*R[k-1](x)^2) / 2 mod (q^(2^k))
 
@@ -1550,12 +1550,21 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 				if (sqrt_prof.on) {
 					sqrt_prof.lift_mul += prof_now() - t0;
 					sqrt_prof.lift_steps++;
-					logprintf(obj, "  lift step %2u: q %8.3lf Mbit, prod mod q %7.2lf s%s, multiplies %7.2lf s\n",
-							i, (double)mpz_sizeinbase(*qi, 2) / 1e6,
-							sqrt_prof.lift_modq - prev_modq,
-							(sqrt_prof.lift_modq_gpu > prev_gpu) ?
-								" (gpu)" : "",
-							sqrt_prof.lift_mul - prev_mul);
+					if (num_roots > 1)
+						logprintf(obj, "  lift step %2u (root %u/%u): q %8.3lf Mbit, prod mod q %7.2lf s%s, multiplies %7.2lf s\n",
+								i, r_idx + 1, num_roots,
+								(double)mpz_sizeinbase(*qi, 2) / 1e6,
+								sqrt_prof.lift_modq - prev_modq,
+								(sqrt_prof.lift_modq_gpu > prev_gpu) ?
+									" (gpu)" : "",
+								sqrt_prof.lift_mul - prev_mul);
+					else
+						logprintf(obj, "  lift step %2u: q %8.3lf Mbit, prod mod q %7.2lf s%s, multiplies %7.2lf s\n",
+								i, (double)mpz_sizeinbase(*qi, 2) / 1e6,
+								sqrt_prof.lift_modq - prev_modq,
+								(sqrt_prof.lift_modq_gpu > prev_gpu) ?
+									" (gpu)" : "",
+								sqrt_prof.lift_mul - prev_mul);
 					prev_modq = sqrt_prof.lift_modq;
 					prev_mul = sqrt_prof.lift_mul;
 					prev_gpu = sqrt_prof.lift_modq_gpu;

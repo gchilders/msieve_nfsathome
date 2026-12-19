@@ -1658,6 +1658,9 @@ static int ensure_mu(gctx *c, mpz_t q)
 	uint64 k_old = c->k;
 	int reuse;
 
+	if (c->have_mu && mpz_cmp(c->qprev, q) == 0)
+		return (2 * c->k > c->nc) ? -1 : 0;
+
 	/* exactly q's digit count: Barrett's estimate is only accurate
 	   while b^(k-1) <= q < b^k, and a k one too large leaves the
 	   error scaled by b^(k-1)/q, which runs to a whole digit */
@@ -1675,12 +1678,20 @@ static int ensure_mu(gctx *c, mpz_t q)
 
 	reuse = c->have_mu && mpz_sgn(c->qprev) != 0;
 	if (reuse) {
-		mpz_t sq;
+		size_t q_bits = mpz_sizeinbase(q, 2);
+		size_t prev_bits = mpz_sizeinbase(c->qprev, 2);
 
-		mpz_init(sq);
-		mpz_mul(sq, c->qprev, c->qprev);
-		reuse = (mpz_cmp(sq, q) == 0);
-		mpz_clear(sq);
+		if (q_bits < 2 * prev_bits - 1 || q_bits > 2 * prev_bits) {
+			reuse = 0;
+		}
+		else {
+			mpz_t sq;
+
+			mpz_init(sq);
+			mpz_mul(sq, c->qprev, c->qprev);
+			reuse = (mpz_cmp(sq, q) == 0);
+			mpz_clear(sq);
+		}
 	}
 
 	if (reuse && mu_newton(c, &c->mu, &c->mu, k_old) == 0) {

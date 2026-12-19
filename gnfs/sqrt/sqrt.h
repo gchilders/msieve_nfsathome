@@ -25,6 +25,10 @@ extern "C" {
 /* print informational GPU/CPU selection and retry messages only to
    stdout (never to the logfile) so the logfile matches CPU sqrt output */
 
+#ifdef __GNUC__
+static INLINE void sqrt_infoprintf(msieve_obj *obj, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+#endif
 static INLINE void sqrt_infoprintf(msieve_obj *obj, const char *fmt, ...) {
 	va_list ap;
 
